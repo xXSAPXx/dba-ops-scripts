@@ -2922,7 +2922,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_backup_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_backup_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -3002,7 +3002,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -3351,7 +3351,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_incremental_backup_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_incremental_backup_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -3431,7 +3431,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_incremental_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_incremental_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -3703,7 +3703,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "(node_postgresql_logical_backup_duration_seconds{exported_instance=~\"$vm\"} + node_postgresql_logical_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) (node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "(node_postgresql_logical_backup_duration_seconds{exported_instance=~\"$vm\"} + node_postgresql_logical_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) ((node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -3783,7 +3783,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_logical_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_logical_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_logical_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -5092,7 +5092,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_pgbackrest_check_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_pgbackrest_check_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_pgbackrest_check_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -5172,7 +5172,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_postgresql_pgbackrest_verify_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_postgresql_pgbackrest_verify_duration_seconds{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} != node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} offset $__interval) or (node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} unless node_postgresql_last_successful_pgbackrest_verify_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,

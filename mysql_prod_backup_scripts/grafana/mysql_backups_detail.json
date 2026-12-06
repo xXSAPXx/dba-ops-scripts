@@ -1848,7 +1848,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "(node_mysql_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) (node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "(node_mysql_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) ((node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -1928,7 +1928,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_mysql_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_mysql_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -2289,7 +2289,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "(node_mysql_incremental_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_incremental_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) (node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "(node_mysql_incremental_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_incremental_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) ((node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -2369,7 +2369,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_mysql_incremental_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_mysql_incremental_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_incremental_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -2641,7 +2641,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "(node_mysql_shell_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_shell_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) (node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "(node_mysql_shell_backup_duration_seconds{exported_instance=~\"$vm\"} + node_mysql_shell_backup_transfer_duration_seconds{exported_instance=~\"$vm\"}) and on (instance, exported_instance) ((node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
@@ -2721,7 +2721,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "node_mysql_shell_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) (node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval)",
+          "expr": "node_mysql_shell_backup_size_bytes{exported_instance=~\"$vm\"} and on (instance, exported_instance) ((node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} != node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval) or (node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} unless node_mysql_last_successful_shell_backup_date{exported_instance=~\"$vm\"} offset $__interval))",
           "instant": false,
           "legendFormat": "{{exported_instance}}",
           "range": true,
