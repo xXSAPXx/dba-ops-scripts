@@ -4497,7 +4497,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "The WAL each replication slot holds (from its restart_lsn). A slot in use holds little; a slot that no client reads holds all WAL written since its client stopped, and grows until the disk is full. A lost slot (past max_slot_wal_keep_size) holds nothing: its client must start again from a new copy.",
+      "description": "The WAL each replication slot holds (from its restart_lsn). A slot in use holds little; a slot that no client reads holds all WAL written since its client stopped, and grows until the disk is full. A lost slot (past max_slot_wal_keep_size) holds nothing. A logical slot's client must start again from a new copy; a replica catches up from the archive (restore_command), but its slot must be created again.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4573,7 +4573,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Every replication slot now: what it holds, whether a client reads it, and whether PostgreSQL gave it up.",
+      "description": "Every replication slot now: what it holds, how much more WAL it can fall behind before PostgreSQL gives it up (max_slot_wal_keep_size; empty without that limit), whether a client reads it, and whether PostgreSQL gave it up.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4612,6 +4612,48 @@
               {
                 "id": "decimals",
                 "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Until lost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "red",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1073741824
+                    },
+                    {
+                      "color": "text",
+                      "value": 2147483648
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
               }
             ]
           },
@@ -4749,6 +4791,19 @@
           "legendFormat": "",
           "range": false,
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (exported_instance, slot, slot_type) (node_postgresql_wal_slot_safe_bytes{exported_instance=~\"$vm\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "",
+          "range": false,
+          "refId": "D"
         }
       ],
       "title": "Slots",
@@ -4764,12 +4819,13 @@
               "Time": true
             },
             "indexByName": {
-              "Value #A": 3,
-              "Value #B": 4,
-              "Value #C": 5,
               "exported_instance": 0,
               "slot": 1,
-              "slot_type": 2
+              "slot_type": 2,
+              "Value #A": 3,
+              "Value #D": 4,
+              "Value #B": 5,
+              "Value #C": 6
             },
             "renameByName": {
               "Value #A": "Holds",
@@ -4777,7 +4833,8 @@
               "Value #C": "Lost",
               "exported_instance": "VM",
               "slot": "Slot",
-              "slot_type": "Type"
+              "slot_type": "Type",
+              "Value #D": "Until lost"
             }
           }
         }

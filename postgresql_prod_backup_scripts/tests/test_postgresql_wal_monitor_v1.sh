@@ -65,7 +65,8 @@ exec "$@"
 EOF
 
 # Mock psql: answers the script's three queries from variables. PSQL_DOWN fails the connection, PSQL_HANG never answers, SLOTS_FAIL fails
-# the slots' query. PG_SLOTS: one line per slot, name|type|active|lost|bytes held (\n between lines).
+# the slots' query. PG_SLOTS: one line per slot, name|type|active|lost|bytes held|bytes before it is lost (\n between lines; the last
+# field empty without max_slot_wal_keep_size, and for a lost slot).
 cat > "$T/bin/psql" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$T/psql.args"
@@ -135,7 +136,7 @@ M="$T/textfile/postgresql_wal_archive.prom"
 metric(){ awk -v m="node_postgresql_$1{instance=\"pg-test-src\"${2:-}}" 'index($0, m " ") == 1 {v=$2} END {print v}' "$M" 2>/dev/null; }
 run_metric(){ awk -v m="$2{" 'index($0, m) == 1 {v=$2} END {print v}' "$T/textfile/postgresql_$1.prom" 2>/dev/null; }
 # Every line of the file is a valid metric (one bad line makes node_exporter drop the whole file), each metric once:
-valid_metrics(){ [ -s "$M" ] && ! grep -vqE '^node_postgresql_[a-z_]+\{instance="pg-test-src"(,slot="[a-z0-9_]+",slot_type="[a-z]+")?\} [0-9]+$' "$M" && [ -z "$(awk '{print $1}' "$M" | sort | uniq -d)" ]; }
+valid_metrics(){ [ -s "$M" ] && ! grep -vqE '^node_postgresql_[a-z_]+\{instance="pg-test-src"(,slot="[a-z0-9_]+",slot_type="[a-z]+")?\} -?[0-9]+$' "$M" && [ -z "$(awk '{print $1}' "$M" | sort | uniq -d)" ]; }
 logged(){ grep -c "| pg-test-src | --archive_status =====" "$T/monitor.log" 2>/dev/null; }
 ready(){ touch -d "$2" "$PGDATA/pg_wal/archive_status/$1.ready"; }
 no_ready(){ rm -f "$PGDATA"/pg_wal/archive_status/*; }
@@ -212,8 +213,15 @@ echo "--- replication slots"
 PG_SLOTS='debezium|logical|0|0|3221225472\nreplica1|physical|1|0|16777216' run --archive_status
 check "a series per slot, with the WAL it holds, in use or not, lost or not" 0 "Slot debezium (logical, NOT in use): holds 3.0G of WAL." '[ "$(metric wal_slot_retained_bytes ",slot=\"debezium\",slot_type=\"logical\"")" = 3221225472 ] && [ "$(metric wal_slot_active ",slot=\"debezium\",slot_type=\"logical\"")" = 0 ] && [ "$(metric wal_slot_active ",slot=\"replica1\",slot_type=\"physical\"")" = 1 ] && [ "$(metric wal_slot_lost ",slot=\"replica1\",slot_type=\"physical\"")" = 0 ] && valid_metrics'
 check "slots held or not in use are not a change of state" - "Slot replica1 (physical, in use)" '[ "$(logged)" = $((L + 2)) ]'
-L=$(logged); PG_SLOTS='debezium|logical|0|1|0' run --archive_status
-check "a lost slot: lost 1, logged" 0 "Slot debezium (logical): LOST" '[ "$(metric wal_slot_lost ",slot=\"debezium\",slot_type=\"logical\"")" = 1 ] && [ "$(logged)" = $((L + 1)) ] && grep -q "archiving works, slot debezium lost" "$T/monitor.state"'
+check "without max_slot_wal_keep_size: no safe_bytes series" - "" '! grep -q wal_slot_safe_bytes "$M"'
+PG_SLOTS='debezium|logical|0|0|3221225472|2147483648\nreplica1|physical|1|0|16777216|5352980480' run --archive_status
+check "with max_slot_wal_keep_size: the WAL each slot may still fall behind, logged with what it holds" 0 "Slot debezium (logical, NOT in use): holds 3.0G of WAL, 2.0G more before it is lost." '[ "$(metric wal_slot_safe_bytes ",slot=\"debezium\",slot_type=\"logical\"")" = 2147483648 ] && [ "$(metric wal_slot_safe_bytes ",slot=\"replica1\",slot_type=\"physical\"")" = 5352980480 ] && valid_metrics'
+PG_SLOTS='debezium|logical|0|0|5905580032|-536870912' run --archive_status
+check "past the limit, not yet removed: a negative value, not a change of state" 0 "Slot debezium (logical, NOT in use): holds 5.5G of WAL, past max_slot_wal_keep_size: lost at the next checkpoint." '[ "$(metric wal_slot_safe_bytes ",slot=\"debezium\",slot_type=\"logical\"")" = -536870912 ] && [ "$(metric wal_slot_lost ",slot=\"debezium\",slot_type=\"logical\"")" = 0 ] && [ "$(logged)" = $((L + 2)) ] && valid_metrics'
+L=$(logged); PG_SLOTS='debezium|logical|0|1|0|' run --archive_status
+check "a lost slot: lost 1, logged, no safe_bytes (PostgreSQL gives none)" 0 "Slot debezium (logical): LOST" '[ "$(metric wal_slot_lost ",slot=\"debezium\",slot_type=\"logical\"")" = 1 ] && ! grep -q wal_slot_safe_bytes "$M" && [ "$(logged)" = $((L + 1)) ] && grep -q "archiving works, slot debezium lost" "$T/monitor.state"'
+L=$(logged); PG_SLOTS='replica1|physical|1|1|0|' run --archive_status
+check "a lost physical slot its replica streams through again: lost 1, create it again" 0 "Slot replica1 (physical, in use): LOST, it keeps no WAL for its replica (max_slot_wal_keep_size). A replica with restore_command catches up from the archive: drop the slot and create it again." '[ "$(metric wal_slot_lost ",slot=\"replica1\",slot_type=\"physical\"")" = 1 ] && [ "$(metric wal_slot_retained_bytes ",slot=\"replica1\",slot_type=\"physical\"")" = 0 ] && ! grep -q wal_slot_safe_bytes "$M" && [ "$(logged)" = $((L + 1)) ] && valid_metrics'
 run --archive_status
 check "the slot dropped: its series are gone" 0 "Replication slots: none." '! grep -q wal_slot "$M"'
 SLOTS_FAIL=1 run --archive_status

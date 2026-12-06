@@ -36,7 +36,11 @@ set -uo pipefail
 #      is wrong. The oldest waiting segment is 0 when nothing waits.
 #    - pg_wal's size, its disk's free space, and the current WAL position (its rate is the WAL written per second).
 #    - The replication slots: the WAL each one holds (from its restart_lsn), whether a client is using it, and whether PostgreSQL has
-#      invalidated it (lost, past max_slot_wal_keep_size). A slot that nothing reads holds WAL until pg_wal's disk is full.
+#      invalidated it (lost, past max_slot_wal_keep_size). A slot that nothing reads holds WAL until pg_wal's disk is full, unless
+#      max_slot_wal_keep_size is set: then also how much more WAL the server can write before the slot is lost (safe_wal_size). It
+#      falls as the slot's client falls behind, and below 0 the slot is past the limit: lost at the next checkpoint. Lab-tested
+#      (PostgreSQL 17): a replica whose physical slot was lost catches up from the archive (restore_command) and then streams through
+#      the lost slot again, but the slot keeps no WAL for it any more. It stays lost (invalidation_reason) until it is created again.
 #    - pgBackRest's logs, for dropped WAL (see 3).
 #    The waiting WAL and pg_wal are read from the disk, so they are still reported when PostgreSQL does not answer (e.g. a full pg_wal disk).
 # 3) archive-push-queue-max: when more WAL waits than that (the bucket unreachable for a long time), pgBackRest tells PostgreSQL the WAL
@@ -61,7 +65,8 @@ set -uo pipefail
 #    for a while right after a drop, see 3), node_postgresql_wal_archive_oldest_waiting_seconds and
 #    node_postgresql_wal_archive_waiting_files (falling behind, before archive-push-queue-max is reached), an increase of
 #    node_postgresql_wal_archive_dropped_total (a hole in the repository), node_postgresql_wal_slot_retained_bytes with
-#    node_postgresql_wal_slot_active (a slot that nothing reads), node_postgresql_wal_slot_lost, node_postgresql_pgbackrest_check_status
+#    node_postgresql_wal_slot_active (a slot that nothing reads), node_postgresql_wal_slot_safe_bytes (a slot close to being lost, e.g.
+#    below 1 GB; only with max_slot_wal_keep_size), node_postgresql_wal_slot_lost, node_postgresql_pgbackrest_check_status
 #    and node_postgresql_pgbackrest_verify_status with the age of their last success, and node_postgresql_wal_monitor_last_run_date (the
 #    monitor itself has stopped).
 # 6) Logs to /var/log/postgresql_wal_monitor.log (with colors). --archive_status runs every minute, so it logs only a change: archiving
@@ -239,7 +244,8 @@ save_state(){
 # Function to add one metric to the --archive_status file. A metric with an empty or non-numeric value makes node_exporter drop the
 # whole file, so such a value is left out with a warning. $1 the name after node_postgresql_, $2 the value, $3 more labels:
 add_metric(){
-    if [[ "$2" =~ ^[0-9]+$ ]]; then
+    # Only whole numbers. Negative only for a slot past max_slot_wal_keep_size (wal_slot_safe_bytes):
+    if [[ "$2" =~ ^-?[0-9]+$ ]]; then
         printf 'node_postgresql_%s{instance="%s"%s} %s\n' "$1" "$SERVER_NAME" "${3:-}" "$2" >> "$METRICS_TMP"
     else
         say "$YELLOW" "Warning: Unable to read a value for node_postgresql_$1 (got '$2'), so it is left out."
@@ -294,32 +300,50 @@ read_archiver(){
 }
 
 
-# Function to read the replication slots: the WAL each one holds, whether a client is using it, whether it is lost (see 2).
+# Function to read the replication slots: the WAL each one holds, how much more it may hold before it is lost (only with
+# max_slot_wal_keep_size), whether a client is using it, whether it is lost (see 2).
 # One series per slot (labels slot and slot_type); a slot that is dropped disappears with the next run:
 read_slots(){
-    local SLOT TYPE ACTIVE LOST RETAINED LABELS COUNT=0
+    local SLOT TYPE ACTIVE LOST RETAINED SAFE LABELS ROOM COUNT=0
 
     [ "$PG_ANSWERED" == "yes" ] || return 0
-    if ! run_psql "SELECT slot_name, slot_type, active::int, coalesce((wal_status = 'lost')::int, 0),
-            coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint
-            FROM pg_replication_slots ORDER BY 5 DESC, 1"; then
+    # Lost: wal_status, or invalidation_reason (PostgreSQL 17+, read through to_jsonb so older versions run the same query). A lost
+    # physical slot whose replica streams through it again shows wal_status unreserved, but it keeps no WAL: lost, 0 held, and no
+    # safe_wal_size. That is NULL without max_slot_wal_keep_size too: then the 6th column is empty.
+    if ! run_psql "SELECT slot_name, slot_type, active::int, lost::int,
+            CASE WHEN lost THEN 0 ELSE coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0) END::bigint,
+            CASE WHEN NOT lost THEN safe_wal_size END
+            FROM (SELECT s.*, coalesce(wal_status = 'lost' OR to_jsonb(s) ->> 'invalidation_reason' IS NOT NULL, false) AS lost
+                  FROM pg_replication_slots s) AS slots ORDER BY 5 DESC, 1"; then
         say "$YELLOW" "Warning: Unable to read the replication slots (${PSQL_ERROR})."
         return 0
     fi
 
-    while IFS='|' read -r SLOT TYPE ACTIVE LOST RETAINED; do
+    while IFS='|' read -r SLOT TYPE ACTIVE LOST RETAINED SAFE; do
         [ -n "$SLOT" ] || continue
         COUNT=$((COUNT + 1))
         LABELS=",slot=\"${SLOT}\",slot_type=\"${TYPE}\""
         add_metric wal_slot_retained_bytes "$RETAINED" "$LABELS"
+        [ -n "$SAFE" ] && add_metric wal_slot_safe_bytes "$SAFE" "$LABELS"
         add_metric wal_slot_active "$ACTIVE" "$LABELS"
         add_metric wal_slot_lost "$LOST" "$LABELS"
+        if [ -z "$SAFE" ]; then
+            ROOM=""
+        elif [ "$SAFE" -gt 0 ]; then
+            ROOM=", $(numfmt --to=iec "$SAFE" 2>/dev/null || echo "${SAFE} bytes") more before it is lost"
+        else
+            ROOM=", past max_slot_wal_keep_size: lost at the next checkpoint"
+        fi
         if [ "$LOST" == "1" ]; then
             # A lost slot is part of the state, so it is logged when it happens:
             STATE+=", slot ${SLOT} lost"
-            say "$RED" "Slot ${SLOT} (${TYPE}): LOST, PostgreSQL removed the WAL it needed (max_slot_wal_keep_size). Its client must start again from a new copy."
+            if [ "$TYPE" == "physical" ]; then
+                say "$RED" "Slot ${SLOT} (physical, $( [ "$ACTIVE" == "1" ] && echo "in use" || echo "NOT in use" )): LOST, it keeps no WAL for its replica (max_slot_wal_keep_size). A replica with restore_command catches up from the archive: drop the slot and create it again."
+            else
+                say "$RED" "Slot ${SLOT} (${TYPE}): LOST, PostgreSQL removed the WAL it needed (max_slot_wal_keep_size). Its client must start again from a new copy."
+            fi
         else
-            say "$WHITE" "Slot ${SLOT} (${TYPE}, $( [ "$ACTIVE" == "1" ] && echo "in use" || echo "NOT in use" )): holds $(numfmt --to=iec "${RETAINED:-0}" 2>/dev/null || echo "${RETAINED} bytes") of WAL."
+            say "$WHITE" "Slot ${SLOT} (${TYPE}, $( [ "$ACTIVE" == "1" ] && echo "in use" || echo "NOT in use" )): holds $(numfmt --to=iec "${RETAINED:-0}" 2>/dev/null || echo "${RETAINED} bytes") of WAL${ROOM}."
         fi
     done <<< "$PSQL_OUT"
     [ "$COUNT" -eq 0 ] && say "$WHITE" "Replication slots: none."
