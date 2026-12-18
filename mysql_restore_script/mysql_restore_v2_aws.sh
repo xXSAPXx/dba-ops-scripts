@@ -12,6 +12,7 @@
 #  - DATA_DIR: this server's datadir, on a disk with room for the whole database (decompressed). MySQL runs as the systemd service mysqld.
 #  - The mysqld service starts mysqld with $MYSQLD_OPTS (Percona's does), and /etc/sysconfig/mysql does not set MYSQLD_OPTS: the script starts MySQL closed with it.
 #  - INCREMENTAL_DIR: a folder on a disk with room for one incremental backup (decompressed).
+#  - LOCAL_BACKUP_DIR: BACKUP_DIR of the backup script, to restore a full backup from its local copy (--local).
 #  - SHELL_RESTORE_DIR: a folder on a disk with room for one MySQL Shell dump, to fetch MySQL Shell archives.
 #  - BINLOG_RESTORE_DIR: a folder on a disk with room for the binlogs to replay, to fetch binlogs.
 #  - PREPARE_MEMORY: about half of MemAvailable, checked with MySQL stopped. xtrabackup can't use huge pages reserved for MySQL (see the variable below).
@@ -20,7 +21,7 @@
 #  - Run it as root.
 #
 # Decide:
-#  - Which backups: the full backup, then its incremental backups up to the moment to restore (see the usage: aws s3 ls).
+#  - Which backups: the full backup, then its incremental backups up to the moment to restore (see --help).
 #    For a moment between two backups: the last backup that ENDED before it, then the binlogs. The backup names show when a backup started, but its data reaches its end.
 #  - Restoring on the same server: the restore deletes the binlogs in the datadir, also those not in the bucket yet (up to one cron interval of changes).
 #    To keep them: run mysql_binlog_backup_v2_aws.sh --continuous_binlog_backup first or, with MySQL down, copy them off the datadir by hand.
@@ -43,6 +44,7 @@ ulimit -c 0
 # 1) Checks what it can before it stops MySQL: the backup names and their order, that they are in the bucket, and the encryption key.
 # 2) Restores each backup with one command: streamed from the bucket, then decrypted and decompressed on the way (xbstream),
 #    so nothing encrypted is stored on disk. The full backup goes straight into the datadir, each incremental into INCREMENTAL_DIR.
+#    With --local, the full backup is read from LOCAL_BACKUP_DIR instead of the bucket (--xtrabackup_local backups too).
 # 3) Prepares each backup with a separate command (--use-memory=PREPARE_MEMORY), with --apply-log-only for all but the last one.
 # 4) Restores the incremental backups one at a time: extract, apply, delete. INCREMENTAL_DIR never holds more than one.
 # 5) Reads the encryption key from AWS Secrets Manager into a file on the RAM disk (/dev/shm), removed when the script ends.
@@ -79,6 +81,8 @@ ENCRYPTION_KEY_SECRET="mysql-single/backup-encryption-key"
 DATA_DIR="/var/lib/mysql"
 # Each incremental backup is extracted here, applied to DATA_DIR, and deleted before the next one:
 INCREMENTAL_DIR="/backup/restore_incremental"
+# With --local, the full backup is read from here instead of the bucket:
+LOCAL_BACKUP_DIR="/backup"
 # A MySQL Shell archive is unpacked into a folder here. Not directly in /backup: the backup script's cleanup deletes full-instance-backup*
 # folders there that are over a day old, and tar restores the folder's old date, so the next backup run would delete it:
 SHELL_RESTORE_DIR="/backup/restore_shell"
@@ -98,7 +102,48 @@ BINLOG_CHAIN_STATE="/opt/scripts/mysql_binlog_backup.state"
 # Set to the key file on the RAM disk once the key is read:
 KEY_FILE=""
 
+# Function Help:
+show_help() {
+    echo "================================================================================================================================="
+    echo
+    echo -e "${GREEN}Available Restore Options:${RESET} 🔧"
+    echo
+    echo -e "  ${CYAN}<full backup>${RESET}                    | Restore a full XtraBackup backup from the S3 bucket. It stops MySQL and DELETES everything in $DATA_DIR."
+    echo -e "  ${CYAN}<full backup> <incrementals>${RESET}     | The same, then apply its incremental backups: give them in order, up to the one to restore."
+    echo -e "  ${CYAN}--local <full backup> ...${RESET}        | The same, but the full backup is read from $LOCAL_BACKUP_DIR instead of the bucket."
+    echo -e "                                   | Its incremental backups still come from the bucket. --xtrabackup_local backups work too, without incrementals."
+    echo -e "  ${CYAN}<MySQL Shell archive>${RESET}            | Only fetch the archive into $SHELL_RESTORE_DIR. MySQL is not touched: you choose what to load."
+    echo -e "  ${CYAN}--fetch_binlogs <server>${RESET}         | After an XtraBackup restore, for a later moment: only fetch the binlogs of the server the backup came from,"
+    echo -e "                                   | into $BINLOG_RESTORE_DIR. You replay them by hand (the script prints how)."
+    echo -e "  ${CYAN}--help${RESET}                           | Display this help message."
+    echo
+    echo -e "${GREEN}Examples:${RESET}"
+    echo
+    echo -e "  Full backup:           $0 2026-10-31-130108-dbfull.xbstream"
+    echo -e "  Full + 1 incremental:  $0 2026-10-31-130108-dbfull.xbstream 2026-10-31-131934-dbincr.xbstream"
+    echo -e "  The same, local full:  $0 --local 2026-10-31-130108-dbfull.xbstream 2026-10-31-131934-dbincr.xbstream"
+    echo -e "  MySQL Shell archive:   $0 full-instance-backup-2026-10-31-130108.tar.xbcrypt"
+    echo -e "  Binlogs:               $0 --fetch_binlogs mysql-server-1"
+    echo
+    echo -e "${GREEN}Find the names:${RESET}"
+    echo
+    echo -e "  Backups: aws s3 ls $S3_BUCKET/ --human-readable | grep -E 'xbstream|xbcrypt'"
+    echo -e "  Servers: aws s3 ls $BINLOG_S3_BUCKET/"
+    echo
+    echo -e "  ${YELLOW}After an XtraBackup restore, MySQL is CLOSED to clients until you run: systemctl restart mysqld${RESET}"
+    echo -e "  Every run is logged to $LOG_FILE (with colors: less -R $LOG_FILE)."
+    echo
+    echo "================================================================================================================================="
+}
+
+
 # === Backup arguments: the full backup, then its incremental backups in order (names as aws s3 ls shows them) ===
+# With --local before them, this is the local copy of the full backup (empty without it). The incremental backups always come from the bucket:
+LOCAL_FULL_BACKUP=""
+if [ "${1:-}" = "--local" ]; then
+    LOCAL_FULL_BACKUP="$LOCAL_BACKUP_DIR/${2:-}"
+    shift
+fi
 FULL_BACKUP="${1:-}"
 INCREMENTAL_BACKUPS=("${@:2}")
 # The file name decides the path: for a MySQL Shell archive, this is the folder it unpacks to (empty for an XtraBackup restore):
@@ -111,29 +156,31 @@ if [ "$FULL_BACKUP" = "--fetch_binlogs" ]; then
     INCREMENTAL_BACKUPS=()
 fi
 
-if [ -z "$FULL_BACKUP" ] || [ "$*" = "--fetch_binlogs" ]; then
+# --help, and wrong arguments, end here: nothing is logged or changed:
+ARGUMENT_ERROR=""
+case "$*" in
+    --help)
+        show_help
+        exit 0
+        ;;
+    "")
+        ARGUMENT_ERROR="Missing backup argument."
+        ;;
+    --fetch_binlogs)
+        ARGUMENT_ERROR="--fetch_binlogs needs the server the backup came from."
+        ;;
+    --fetch_binlogs\ *)
+        ;;
+    --*)
+        ARGUMENT_ERROR="Invalid argument '$1'."
+        ;;
+esac
+[ -n "$LOCAL_FULL_BACKUP" ] && [[ "$FULL_BACKUP" != *-dbfull.xbstream ]] && ARGUMENT_ERROR="--local needs a full XtraBackup backup (<time>-dbfull.xbstream)."
+
+if [ -n "$ARGUMENT_ERROR" ]; then
     echo
-    echo -e "${RED}╰┈➤ Error: Missing backup argument.${RESET}"
-    echo "======================================================================================================================"
-    echo
-    echo -e " ${CYAN}--Example Usage:${RESET}         | $0 2026-10-31-130108-dbfull.xbstream"
-    echo
-    echo -e " ${CYAN}--With Incrementals:${RESET}     | $0 2026-10-31-130108-dbfull.xbstream \\"
-    echo -e "                          |     2026-10-31-131934-dbincr.xbstream 2026-10-31-132156-dbincr.xbstream"
-    echo -e "                          | The full backup first, then its incremental backups in order, up to the one to restore."
-    echo
-    echo -e " ${CYAN}--MySQL Shell Archive:${RESET}   | $0 full-instance-backup-2026-10-31-130108.tar.xbcrypt"
-    echo -e "                          | Only fetched into $SHELL_RESTORE_DIR. MySQL is not touched: you choose what to load."
-    echo
-    echo -e " ${CYAN}--Fetch Binlogs:${RESET}         | $0 --fetch_binlogs <server the backup came from>"
-    echo -e "                          | After an XtraBackup restore, for a moment later than the backup. Only fetched into $BINLOG_RESTORE_DIR:"
-    echo -e "                          | you replay them by hand (the script prints how). Servers: aws s3 ls $BINLOG_S3_BUCKET/"
-    echo
-    echo -e " ${CYAN}--Check Latest Backups:${RESET}  | aws s3 ls $S3_BUCKET/ --human-readable | grep -E 'xbstream|xbcrypt'"
-    echo
-    echo -e " ${YELLOW}--After a Restore:${RESET}       | MySQL is CLOSED to clients until you run: systemctl restart mysqld"
-    echo
-    echo "======================================================================================================================"
+    echo -e "${RED}╰┈➤ Error: $ARGUMENT_ERROR${RESET}"
+    show_help
     exit 1
 fi
 
@@ -151,10 +198,22 @@ format_duration(){
 }
 
 
-# Function to restore one backup into a folder with one command: streamed from the bucket, then decrypted and decompressed by xbstream.
+# Function to print a backup: from the bucket, or the full backup from its local copy (--local).
+# It runs in a pipeline, with the backup on stdout, so the ERR message of the main script is off in it:
+read_backup(){
+    trap - ERR
+    if [ -n "$LOCAL_FULL_BACKUP" ] && [ "$1" = "$FULL_BACKUP" ]; then
+        cat "$LOCAL_FULL_BACKUP"
+    else
+        aws s3 cp "$S3_BUCKET/$1" -
+    fi
+}
+
+
+# Function to restore one backup into a folder with one command: streamed (read_backup), then decrypted and decompressed by xbstream.
 # xbstream 8.4 prints "encryption: both encryption key and key file specified." a few times: harmless, only the key file is given:
 restore_backup(){
-    aws s3 cp "$S3_BUCKET/$1" - | xbstream -x -C "$2" --parallel=16 --decompress --decompress-threads=16 \
+    read_backup "$1" | xbstream -x -C "$2" --parallel=16 --decompress --decompress-threads=16 \
         --decrypt=AES256 --encrypt-key-file="$KEY_FILE" --encrypt-threads=16 --verbose
 }
 
@@ -177,7 +236,7 @@ if [ -n "$SOURCE_SERVER" ]; then
 elif [ -n "$DUMP_FOLDER" ]; then
     echo -e "${GREEN} Fetching the MySQL Shell archive (MySQL is not touched):${RESET} $FULL_BACKUP"
 else
-    echo -e "${GREEN} Starting MySQL restore using Xtrabackup:${RESET} $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)"
+    echo -e "${GREEN} Starting MySQL restore using Xtrabackup:${RESET} $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)${LOCAL_FULL_BACKUP:+, the full backup from $LOCAL_BACKUP_DIR}"
 fi
 echo
 echo -e "${CYAN} All output is being logged to:${RESET} $LOG_FILE"
@@ -195,7 +254,7 @@ elif [ -n "$DUMP_FOLDER" ]; then
     RUN_HEADER="Fetch of the MySQL Shell archive $FULL_BACKUP"
 else
     exec > >(tee "$LOG_FILE") 2>&1
-    RUN_HEADER="XtraBackup restore: $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)"
+    RUN_HEADER="XtraBackup restore: $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)${LOCAL_FULL_BACKUP:+, the full backup from $LOCAL_BACKUP_DIR}"
 fi
 echo
 echo -e "${CYAN}===== $(date '+%Y-%m-%d %H:%M:%S') | $(hostname -s) | $RUN_HEADER =====${RESET}"
@@ -259,6 +318,11 @@ done
 
 if [ -z "$SOURCE_SERVER" ]; then
     for BACKUP in "$FULL_BACKUP" "${INCREMENTAL_BACKUPS[@]}"; do
+        # With --local, the full backup only has to be in LOCAL_BACKUP_DIR (--xtrabackup_local backups are never in the bucket):
+        if [ -n "$LOCAL_FULL_BACKUP" ] && [ "$BACKUP" = "$FULL_BACKUP" ]; then
+            [ -f "$LOCAL_FULL_BACKUP" ] || fail "$LOCAL_FULL_BACKUP does not exist."
+            continue
+        fi
         aws s3 ls "$S3_BUCKET/$BACKUP" > /dev/null || fail "Not in the bucket: $S3_BUCKET/$BACKUP"
     done
 fi
@@ -272,7 +336,7 @@ ENCRYPTION_KEY=$(aws secretsmanager get-secret-value --secret-id "$ENCRYPTION_KE
 [ ${#ENCRYPTION_KEY} -eq 32 ] || fail "The encryption key $ENCRYPTION_KEY_SECRET has ${#ENCRYPTION_KEY} characters instead of 32."
 printf '%s' "$ENCRYPTION_KEY" > "$KEY_FILE"
 unset ENCRYPTION_KEY
-echo -e "${YELLOW}Backups found in the bucket, encryption key read from AWS Secrets Manager ($ENCRYPTION_KEY_SECRET).${RESET}"
+echo -e "${YELLOW}Backups found, encryption key read from AWS Secrets Manager ($ENCRYPTION_KEY_SECRET).${RESET}"
 echo
 
 # === Binlogs: only fetched, then the script ends here, so MySQL and the datadir are not touched. A DBA replays them by hand ===
@@ -404,7 +468,7 @@ echo
 # === Full backup: straight into the datadir ===
 # How long each backup took, for the summary at the end:
 DURATIONS=()
-echo -e "${YELLOW}Starting restore from the full backup $FULL_BACKUP...${RESET}"
+echo -e "${YELLOW}Starting restore from the full backup ${LOCAL_FULL_BACKUP:-$FULL_BACKUP}...${RESET}"
 STEP_START=$(date +%s)
 restore_backup "$FULL_BACKUP" "$DATA_DIR"
 FETCH_TIME=$(format_duration $(($(date +%s) - STEP_START)))

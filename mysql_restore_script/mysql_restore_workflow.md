@@ -7,6 +7,7 @@ The diagrams leave the cloud out: **bucket** is the GCS or S3 bucket, and **secr
 | Command | What it does |
 |---|---|
 | `mysql_restore_v2.sh <full> [<incremental> ...]` | **Replaces the datadir** with the backups, then starts MySQL closed to clients. |
+| `mysql_restore_v2.sh --local <full> [<incremental> ...]` | The same, but reads the full backup from `/backup` instead of the bucket. Its incrementals still come from the bucket. A full taken with `--xtrabackup_local` works too, but without incrementals: the ones in the bucket belong to the last uploaded full. |
 | `mysql_restore_v2.sh --fetch_binlogs <server>` | After that restore: fetches the binlogs and prints how to replay them. MySQL is not touched, and a DBA runs the replay by hand. |
 | `mysql_restore_v2.sh <archive>.tar.xbcrypt` | Fetches a MySQL Shell archive and prints how to load it. MySQL is not touched. |
 
@@ -17,11 +18,11 @@ Red: the run ends with exit 1, and MySQL has not been touched.
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
 flowchart TD
-    START(["A person runs the script"]) --> ARGS{"Enough arguments?"}
-    ARGS -->|"no"| USAGE["Print the usage"]:::fail
+    START(["A person runs the script"]) --> ARGS{"Right arguments?"}
+    ARGS -->|"no"| USAGE["Print the error and the help (--help)"]:::fail
     ARGS -->|"yes"| LOG["Start the log /var/log/mysql/mysql_restore.log, with a header line:<br/>a new log for a restore or a MySQL Shell fetch,<br/>the bottom of the restore's log for --fetch_binlogs"]
     LOG --> WHICH{"What was given?"}
-    WHICH -->|"a full backup and<br/>its incrementals"| XCHECK["Check: the tools, the names,<br/>their time order, all in the bucket"]
+    WHICH -->|"a full backup and<br/>its incrementals"| XCHECK["Check: the tools, the names,<br/>their time order, all in the bucket<br/>(with --local, the full backup in /backup)"]
     WHICH -->|"--fetch_binlogs server"| BCHECK["Check: the tools, an XtraBackup restore in the datadir,<br/>no folder from an earlier fetch.<br/>Print where the replay starts: binlog, position, backup end, GTIDs.<br/>Check: one unbroken binlog sequence in the bucket"]
     WHICH -->|"a MySQL Shell archive"| SCHECK["Check: given alone, xbcrypt,<br/>no folder from an earlier fetch, in the bucket"]
     XCHECK -->|"failed"| F1["Fail"]:::fail
@@ -51,11 +52,11 @@ flowchart TD
     START(["From diagram 1"]) --> STOP["Stop mysqld"]
     STOP --> WIPE["Delete everything in the datadir,<br/>binlogs not in the bucket yet included"]
     WIPE --> STATES["Delete both chain states:<br/>incremental and binlog"]
-    STATES --> FULL["Full backup: stream from the bucket, decrypted and<br/>decompressed on the way (xbstream), into the datadir"]
+    STATES --> FULL["Full backup: stream from the bucket (on GCP in parallel parts,<br/>see below) or, with --local, from /backup. Decrypted and<br/>decompressed on the way (xbstream), into the datadir"]
     FULL --> PREP["Prepare (--use-memory=PREPARE_MEMORY),<br/>with --apply-log-only if incrementals follow"]
     PREP --> POS1["Print how long it took (fetch + extract, prepare)<br/>and the binlog position it reached"]
     POS1 --> MORE{"Another incremental?"}
-    MORE -->|"yes"| INC["Stream it into INCREMENTAL_DIR, decrypted and decompressed"]
+    MORE -->|"yes"| INC["Stream it from the bucket into INCREMENTAL_DIR (on GCP in<br/>parallel parts), decrypted and decompressed on the way"]
     INC --> APPLY["Apply it to the datadir,<br/>with --apply-log-only unless it is the last"]
     APPLY --> RMINC["Delete INCREMENTAL_DIR"]
     RMINC --> POS2["Print how long it took (fetch + extract, apply)<br/>and the binlog position it reached"]
@@ -95,6 +96,61 @@ Next binlog to replay (the restored data ends here): mysql-bin.000190, position 
 ```
 
 The replay starts inside that same binlog, not the one after it.
+
+### The parallel download (GCP only)
+
+One `gcloud storage cat` is a single stream, slower than `xbstream` (the XtraBackup tool that unpacks the backup) can read. So `mysql_restore_v2.sh` cuts each XtraBackup backup into parts of 256 MB, downloads 8 of them at the same time, and passes them to `xbstream` **in the right order**. `xbstream` sees one normal download and doesn't know there were parts. In a test with a 5.1 GB file in GCS, one stream reached 184-230 MB/s and the parts 419-529 MB/s.
+
+The AWS script doesn't need this: `aws s3 cp` already downloads in parallel by itself.
+
+```
+8 downloads at once                 RAM disk (/dev/shm)           main loop, one part at a time
+
+gcloud: part 200  ── writes ──►  file "200"  (complete)  ──►  cat 200 ──┐
+gcloud: part 201  ── writes ──►  file "201"  (complete)       waits     ├──►  pipe  ──►  xbstream
+gcloud: part 202  ── writes ──►  file "202"  (half done)      waits     │
+   ...                                                                  │
+gcloud: part 207  ── writes ──►  file "207"  (half done)      waits   ──┘
+```
+
+The life of one part, for example part 200:
+
+1. The main loop (`download_backup`) starts a background process for it (`download_part`).
+2. The process downloads its 256 MB into a file on the RAM disk, checks the file's size, and ends. If that fails, it tries again, up to 3 times.
+3. The file waits until parts 0-199 have been passed on.
+4. The main loop sends it into the pipe to `xbstream` (`cat`), and deletes it.
+5. That frees a place, so the main loop starts part 208.
+
+The same from start to end, for a small backup of 5 parts with 3 at a time:
+
+| Step | Pass on the oldest part | Start the next part |
+|---|---|---|
+| 0 | | part 0 |
+| 1 | | part 1 |
+| 2 | | part 2: now 3 are running |
+| 3 | wait for part 0, pass it on, delete it | part 3 |
+| 4 | wait for part 1, pass it on, delete it | part 4: the last one |
+| 5 | wait for part 2, pass it on, delete it | |
+| 6 | wait for part 3, pass it on, delete it | |
+| 7 | wait for part 4, pass it on, delete it | |
+
+- **How many parts:** the size of the backup in the bucket divided by the part size, rounded up. A 9.1 GB backup has 35 parts, and a 2 TB one about 7,450. The 8 is only how many exist at the same time.
+- **Where the parts are joined:** in the pipe. There is never one big file in RAM: the first byte of part 201 follows the last byte of part 200, as in the original backup.
+- **Why the downloads don't write into the pipe themselves:** 8 processes writing at once would mix their bytes. Only the main loop writes, so the order is always right, even if part 202 is ready before part 200.
+- **How much RAM:** at most 8 x 256 MB = 2 GB of `/dev/shm`, for any backup size. If `xbstream` is slow, the main loop waits for it and no new part starts.
+- **The settings:** `DOWNLOAD_PARTS` and `DOWNLOAD_PART_SIZE`, at the top of the script. Parts of 512 MB were 15-20% faster in the same test, and need 4 GB.
+- **Not for everything:** MySQL Shell archives and binlogs are still downloaded as one stream.
+
+What happens if something goes wrong:
+
+| Problem | Result |
+|---|---|
+| A part fails, or is too short | It is downloaded again. After 3 failed tries, the restore stops with an error. |
+| The backup is replaced in the bucket during the download | The restore stops with an error: every part is asked for from the same version of the file (its `generation`). |
+| The parts arrive swapped, repeated or damaged | `xbstream` stops with an error, before the prepare: every block in the backup has its position and a checksum. |
+| The restore fails or is stopped | The downloads are stopped and the part files deleted. The backup in the bucket is not touched, so run the restore again. |
+
+The size checks matter: `xbstream` gives no error for a backup that ends too early exactly between two of its blocks, and the prepare doesn't always notice it either.
 
 ## 3. Fetching the binlogs, and the replay by hand
 
@@ -218,6 +274,7 @@ mv /root/mysql_backup /root/mysql_binlog_backup /etc/cron.d/
 
 - **A restore to an older point:** the new binlog chain can reach names the old chain has in the bucket. Its upload then fails (it never overwrites), and a later `--fetch_binlogs` refuses two sequences with the same numbers. Move the old chain's binlogs from those numbers on out of the server's folder.
 - **Replay speed:** `mysqlbinlog | mysql` applies one transaction at a time, with a round trip to the server for every event. In the lab (a t3.medium with gp3 disks, 606 MB of binlogs, 199,108 transactions of 5 inserts and 5 updates each), it took 1212 s with `innodb_flush_log_at_trx_commit = 1` and 821 s with `= 2`: a third less. A replay killed halfway and run again first skipped the 107,000 transactions already applied, in about 130 s. Measure it on a real server before counting on it.
+- **`--local` has no size check:** a cut-off copy (from a backup that failed, for example) makes the restore fail, but only after the datadir is deleted. Use a copy whose backup finished successfully.
 - **`PREPARE_MEMORY`:** too much can OOM the server, because xtrabackup can't use huge pages reserved for MySQL. Use about half of `MemAvailable`, checked with MySQL stopped.
 
 ## What it writes
@@ -229,5 +286,6 @@ mv /root/mysql_backup /root/mysql_binlog_backup /etc/cron.d/
 | `/backup/restore_binlogs` | The fetched binlogs, **not encrypted**, readable by root only. A DBA deletes them. |
 | `/backup/restore_shell` | The unpacked MySQL Shell dump, **not encrypted**, readable by root only. A DBA deletes it. |
 | `/dev/shm/mysql_restore_key.*` | The key file, readable by root only, for the run only |
+| `/dev/shm/mysql_restore_parts.*` | GCP only: the parts of the backup being downloaded, still encrypted, at most 2 GB. Deleted when the download ends. |
 | `/var/log/mysql/mysql_restore.log` | Every run, with colors (`less -R`), each starting with a header line. A restore or a MySQL Shell fetch starts a new log, and `--fetch_binlogs` adds to the bottom, so a restore and its binlog fetch stay in one file. |
 | Deleted | `/opt/scripts/mysql_backup.state` and `/opt/scripts/mysql_binlog_backup.state`: the two chain states |
