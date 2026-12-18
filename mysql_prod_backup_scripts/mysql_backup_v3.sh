@@ -359,8 +359,7 @@ xtrabackup_backup() {
             return 1; }
 
         # Run XtraBackup and check for failure. Every file is compressed, then encrypted (AES256) with the key file on the RAM disk.
-        # --encrypt-chunk-size=10M: xtrabackup compresses the data in blocks of up to 10 MB. With the default, 64K, xbstream puts each block together
-        # from up to 160 pieces at the restore, and copies all the earlier ones again for every new piece: a much slower extract.
+        # --encrypt-chunk-size=10M speeds up the restore (the default is 64K).
         # --extra-lsndir also writes xtrabackup_checkpoints (the LSN) to NEW_LSN_DIR: once uploaded, this backup starts a new chain:
         rm -rf "${NEW_LSN_DIR}"
         xtrabackup --backup --datadir="${DATA_DIR}" --stream=xbstream --throttle=60 --parallel=8 --compress \

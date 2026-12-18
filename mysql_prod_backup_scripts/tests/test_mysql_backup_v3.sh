@@ -179,7 +179,7 @@ check "gcloud does not inherit the run lock (fd 9)" - "" '[ ! -e "$T/gcloud_has_
 check "the size metric is the size of the backup file" - "" '[ "$(metric node_mysql_backup_size_bytes)" = "$(stat -c %s "$(find "$T/bucket" -name "*-dbfull.xbstream")")" ] && [ "$(metric node_mysql_backup_size_bytes)" -gt 0 ]'
 check "each metric is in the status file once" - "" '[ -z "$(awk "{print \$1}" "$T/textfile/mysql_backup_status.prom" | sort | uniq -d)" ]'
 check "the backup is encrypted with the key from Secret Manager, in a file, not on a command line" - "Encryption key read from GCP Secret Manager" 'grep -q -- "--encrypt=AES256 --encrypt-key-file=$T/shm/mysql_backup_key\." "$T/xtrabackup.args" && [ "$(cat "$T/key_seen")" = "$KEY" ] && [ "$(wc -c < "$T/key_seen")" = 32 ] && ! grep -q "$KEY" "$T/xtrabackup.args" "$T/out" "$T/backup.log"'
-check "the full backup is encrypted in 10M chunks, for a fast extract" - "" 'grep -q -- "--encrypt-chunk-size=10M " "$T/xtrabackup.args"'
+check "the full backup is encrypted in 10M chunks" - "" 'grep -q -- "--encrypt-chunk-size=10M " "$T/xtrabackup.args"'
 check "the key file is gone from the RAM disk after the backup" - "" 'no_key_left'
 check "a full backup starts the incremental chain" - "Backup chain moved forward" '[ -f "$T/state/lsn/xtrabackup_checkpoints" ] && [ ! -e "$T/state/lsn.new" ]'
 
