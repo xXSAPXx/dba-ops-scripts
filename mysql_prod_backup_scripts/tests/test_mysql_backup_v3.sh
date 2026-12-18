@@ -179,6 +179,7 @@ check "gcloud does not inherit the run lock (fd 9)" - "" '[ ! -e "$T/gcloud_has_
 check "the size metric is the size of the backup file" - "" '[ "$(metric node_mysql_backup_size_bytes)" = "$(stat -c %s "$(find "$T/bucket" -name "*-dbfull.xbstream")")" ] && [ "$(metric node_mysql_backup_size_bytes)" -gt 0 ]'
 check "each metric is in the status file once" - "" '[ -z "$(awk "{print \$1}" "$T/textfile/mysql_backup_status.prom" | sort | uniq -d)" ]'
 check "the backup is encrypted with the key from Secret Manager, in a file, not on a command line" - "Encryption key read from GCP Secret Manager" 'grep -q -- "--encrypt=AES256 --encrypt-key-file=$T/shm/mysql_backup_key\." "$T/xtrabackup.args" && [ "$(cat "$T/key_seen")" = "$KEY" ] && [ "$(wc -c < "$T/key_seen")" = 32 ] && ! grep -q "$KEY" "$T/xtrabackup.args" "$T/out" "$T/backup.log"'
+check "the full backup is encrypted in 10M chunks" - "" 'grep -q -- "--encrypt-chunk-size=10M " "$T/xtrabackup.args"'
 check "the key file is gone from the RAM disk after the backup" - "" 'no_key_left'
 check "a full backup starts the incremental chain" - "Backup chain moved forward" '[ -f "$T/state/lsn/xtrabackup_checkpoints" ] && [ ! -e "$T/state/lsn.new" ]'
 
@@ -194,6 +195,7 @@ check "no base: the incremental fails and says to take a full backup" 1 "No base
 fresh; run --xtrabackup; FULL_LSN=$(to_lsn)
 fresh; run --xtrabackup_incremental
 check "incremental from the last backup, uploaded as dbincr, its own metrics" 0 "Saved Successful Transfer Metrics for Incremental XtraBackup" 'grep -q -- "--incremental-basedir=$T/state/lsn " "$T/xtrabackup.args" && [ "$(find "$T/bucket" -name "*-dbincr.xbstream" | wc -l)" = 1 ] && [ "$(inc_metric node_mysql_incremental_backup_status)" = 0 ] && [ "$(inc_metric node_mysql_incremental_backup_transfer_status)" = 0 ]'
+check "the incremental is encrypted in 10M chunks, as the full backup" - "" 'grep -q -- "--encrypt-chunk-size=10M " "$T/xtrabackup.args"'
 check "the incremental has its own size metric, the size of its file" - "" '[ "$(inc_metric node_mysql_incremental_backup_size_bytes)" = "$(stat -c %s "$(find "$T/bucket" -name "*-dbincr.xbstream")")" ]'
 check "the chain moved forward, and the local copy is gone" - "" '[ "$(to_lsn)" != "$FULL_LSN" ] && [ -z "$(find "$T/backup" -name "*-dbincr.xbstream")" ] && no_key_left'
 INC_LSN=$(to_lsn)
