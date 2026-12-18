@@ -224,6 +224,7 @@ download_part(){
 
 # Function to stream a backup from the bucket, several parts at a time for speed. The parts are printed in order.
 # It runs in a subshell ( ), with its own EXIT trap. Messages go to stderr: stdout is the backup.
+# How it works, with a picture: "The parallel download" in mysql_restore_workflow.md.
 download_backup()(
     OBJECT=$(gcloud storage objects describe "$1" --format="value(size,generation)") || fail "Unable to read the size of $1." >&2
     read -r SIZE GENERATION <<< "$OBJECT"
@@ -241,6 +242,7 @@ download_backup()(
             cat "$PARTS_DIR/$PART"
             rm -f "$PARTS_DIR/$PART"
         fi
+        # Start the next part in the background:
         if [ "$NEXT" -lt "$PART_COUNT" ]; then
             START=$((NEXT * DOWNLOAD_PART_SIZE))
             END=$((START + DOWNLOAD_PART_SIZE - 1))
