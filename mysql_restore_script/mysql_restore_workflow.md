@@ -7,6 +7,7 @@ The diagrams leave the cloud out: **bucket** is the GCS or S3 bucket, and **secr
 | Command | What it does |
 |---|---|
 | `mysql_restore_v2.sh <full> [<incremental> ...]` | **Replaces the datadir** with the backups, then starts MySQL closed to clients. |
+| `mysql_restore_v2.sh --local <full> [<incremental> ...]` | The same, but reads the full backup from `/backup` instead of the bucket. Its incrementals still come from the bucket. A full taken with `--xtrabackup_local` works too, but without incrementals: the ones in the bucket belong to the last uploaded full. |
 | `mysql_restore_v2.sh --fetch_binlogs <server>` | After that restore: fetches the binlogs and prints how to replay them. MySQL is not touched, and a DBA runs the replay by hand. |
 | `mysql_restore_v2.sh <archive>.tar.xbcrypt` | Fetches a MySQL Shell archive and prints how to load it. MySQL is not touched. |
 
@@ -17,11 +18,11 @@ Red: the run ends with exit 1, and MySQL has not been touched.
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
 flowchart TD
-    START(["A person runs the script"]) --> ARGS{"Enough arguments?"}
-    ARGS -->|"no"| USAGE["Print the usage"]:::fail
+    START(["A person runs the script"]) --> ARGS{"Right arguments?"}
+    ARGS -->|"no"| USAGE["Print the error and the help (--help)"]:::fail
     ARGS -->|"yes"| LOG["Start the log /var/log/mysql/mysql_restore.log, with a header line:<br/>a new log for a restore or a MySQL Shell fetch,<br/>the bottom of the restore's log for --fetch_binlogs"]
     LOG --> WHICH{"What was given?"}
-    WHICH -->|"a full backup and<br/>its incrementals"| XCHECK["Check: the tools, the names,<br/>their time order, all in the bucket"]
+    WHICH -->|"a full backup and<br/>its incrementals"| XCHECK["Check: the tools, the names,<br/>their time order, all in the bucket<br/>(with --local, the full backup in /backup)"]
     WHICH -->|"--fetch_binlogs server"| BCHECK["Check: the tools, an XtraBackup restore in the datadir,<br/>no folder from an earlier fetch.<br/>Print where the replay starts: binlog, position, backup end, GTIDs.<br/>Check: one unbroken binlog sequence in the bucket"]
     WHICH -->|"a MySQL Shell archive"| SCHECK["Check: given alone, xbcrypt,<br/>no folder from an earlier fetch, in the bucket"]
     XCHECK -->|"failed"| F1["Fail"]:::fail
@@ -51,7 +52,7 @@ flowchart TD
     START(["From diagram 1"]) --> STOP["Stop mysqld"]
     STOP --> WIPE["Delete everything in the datadir,<br/>binlogs not in the bucket yet included"]
     WIPE --> STATES["Delete both chain states:<br/>incremental and binlog"]
-    STATES --> FULL["Full backup: stream from the bucket, decrypted and<br/>decompressed on the way (xbstream), into the datadir"]
+    STATES --> FULL["Full backup: stream from the bucket (or, with --local,<br/>from /backup), decrypted and<br/>decompressed on the way (xbstream), into the datadir"]
     FULL --> PREP["Prepare (--use-memory=PREPARE_MEMORY),<br/>with --apply-log-only if incrementals follow"]
     PREP --> POS1["Print how long it took (fetch + extract, prepare)<br/>and the binlog position it reached"]
     POS1 --> MORE{"Another incremental?"}
@@ -73,6 +74,8 @@ flowchart TD
 ```
 
 Each incremental is extracted, applied and deleted before the next one, so `INCREMENTAL_DIR` never holds more than one.
+
+The GCP script downloads each backup 8 parts at a time, because one `gcloud storage cat` is a single, slower stream. `aws s3 cp` already does this by itself.
 
 Each step prints how long it took and the position it reached, and the end sums the durations up, for example:
 

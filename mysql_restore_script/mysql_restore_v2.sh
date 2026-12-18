@@ -16,15 +16,17 @@
 #  - DATA_DIR: this server's datadir, on a disk with room for the whole database (decompressed). MySQL runs as the systemd service mysqld.
 #  - The mysqld service starts mysqld with $MYSQLD_OPTS (Percona's does), and /etc/sysconfig/mysql does not set MYSQLD_OPTS: the script starts MySQL closed with it.
 #  - INCREMENTAL_DIR: a folder on a disk with room for one incremental backup (decompressed).
+#  - LOCAL_BACKUP_DIR: BACKUP_DIR of the backup script, to restore a full backup from its local copy (--local).
 #  - SHELL_RESTORE_DIR: a folder on a disk with room for one MySQL Shell dump, to fetch MySQL Shell archives.
 #  - BINLOG_RESTORE_DIR: a folder on a disk with room for the binlogs to replay, to fetch binlogs.
+#  - DOWNLOAD_PARTS and DOWNLOAD_PART_SIZE: the parallel download of the XtraBackup backups. It needs their product free on the RAM disk /dev/shm (2 GB).
 #  - PREPARE_MEMORY: about half of MemAvailable, checked with MySQL stopped. xtrabackup can't use huge pages reserved for MySQL (see the variable below).
 #  - The relaylog, doublebuff, binlog and log folders the script creates in DATA_DIR: they must match this server's my.cnf.
 #  - MySQL login over the local socket: mysql_config_editor set --login-path=local, or /root/.my.cnf. While MySQL is closed, TCP (127.0.0.1) does not work.
 #  - Run it as root.
 #
 # Decide:
-#  - Which backups: the full backup, then its incremental backups up to the moment to restore (see the usage: gcloud storage ls).
+#  - Which backups: the full backup, then its incremental backups up to the moment to restore (see --help).
 #    For a moment between two backups: the last backup that ENDED before it, then the binlogs. The backup names show when a backup started, but its data reaches its end.
 #  - Restoring on the same server: the restore deletes the binlogs in the datadir, also those not in the bucket yet (up to one cron interval of changes).
 #    To keep them: run mysql_binlog_backup_v2.sh --continuous_binlog_backup first or, with MySQL down, copy them off the datadir by hand.
@@ -45,8 +47,9 @@ ulimit -c 0
 # Script for restoring MySQL from the XtraBackup backups in the GCP bucket. (Version 2)
 # The GCP version of mysql_restore_v2_aws.sh, for the backups of mysql_backup_v3.sh: encrypted, full or incremental (a chain). mysql_restore.sh stays for the old unencrypted backups.
 # 1) Checks what it can before it stops MySQL: the backup names and their order, that they are in the bucket, and the encryption key.
-# 2) Restores each backup with one command: streamed from the bucket, then decrypted and decompressed on the way (xbstream),
+# 2) Restores each backup with one command: streamed from the bucket (in parallel parts), then decrypted and decompressed on the way (xbstream),
 #    so nothing encrypted is stored on disk. The full backup goes straight into the datadir, each incremental into INCREMENTAL_DIR.
+#    With --local, the full backup is read from LOCAL_BACKUP_DIR instead of the bucket (--xtrabackup_local backups too).
 # 3) Prepares each backup with a separate command (--use-memory=PREPARE_MEMORY), with --apply-log-only for all but the last one.
 # 4) Restores the incremental backups one at a time: extract, apply, delete. INCREMENTAL_DIR never holds more than one.
 # 5) Reads the encryption key from GCP Secret Manager into a file on the RAM disk (/dev/shm), removed when the script ends.
@@ -87,6 +90,8 @@ ENCRYPTION_KEY_SERVICE_ACCOUNT="<SERVICE_ACCOUNT>"
 DATA_DIR="/var/lib/mysql"
 # Each incremental backup is extracted here, applied to DATA_DIR, and deleted before the next one:
 INCREMENTAL_DIR="/backup/restore_incremental"
+# With --local, the full backup is read from here instead of the bucket:
+LOCAL_BACKUP_DIR="/backup"
 # A MySQL Shell archive is unpacked into a folder here. Not directly in /backup: the backup script's cleanup deletes full-instance-backup*
 # folders there that are over a day old, and tar restores the folder's old date, so the next backup run would delete it:
 SHELL_RESTORE_DIR="/backup/restore_shell"
@@ -94,6 +99,9 @@ SHELL_RESTORE_DIR="/backup/restore_shell"
 BINLOG_GCP_BUCKET="$GCP_BUCKET/binlog_backups"
 # The binlogs are decrypted into this folder. They can't be streamed to the replay: mysqlbinlog must read all of them in one process, as files:
 BINLOG_RESTORE_DIR="/backup/restore_binlogs"
+# The XtraBackup backups are downloaded in parts of this many bytes (256 MB), this many at a time. The parts wait on the RAM disk (8 x 256 MB = 2 GB):
+DOWNLOAD_PARTS=8
+DOWNLOAD_PART_SIZE=268435456
 # Memory for the prepare (xtrabackup's default is only 100M). Too much can OOM the server: xtrabackup can't use huge pages reserved for MySQL (vm.nr_hugepages).
 # Check with MySQL stopped: grep -E 'HugePages_Total|Hugepagesize|MemAvailable' /proc/meminfo. Then use about half of MemAvailable:
 PREPARE_MEMORY="2G"
@@ -106,7 +114,48 @@ BINLOG_CHAIN_STATE="/opt/scripts/mysql_binlog_backup.state"
 # Set to the key file on the RAM disk once the key is read:
 KEY_FILE=""
 
+# Function Help:
+show_help() {
+    echo "================================================================================================================================="
+    echo
+    echo -e "${GREEN}Available Restore Options:${RESET} 🔧"
+    echo
+    echo -e "  ${CYAN}<full backup>${RESET}                    | Restore a full XtraBackup backup from the GCP bucket. It stops MySQL and DELETES everything in $DATA_DIR."
+    echo -e "  ${CYAN}<full backup> <incrementals>${RESET}     | The same, then apply its incremental backups: give them in order, up to the one to restore."
+    echo -e "  ${CYAN}--local <full backup> ...${RESET}        | The same, but the full backup is read from $LOCAL_BACKUP_DIR instead of the bucket."
+    echo -e "                                   | Its incremental backups still come from the bucket. --xtrabackup_local backups work too, without incrementals."
+    echo -e "  ${CYAN}<MySQL Shell archive>${RESET}            | Only fetch the archive into $SHELL_RESTORE_DIR. MySQL is not touched: you choose what to load."
+    echo -e "  ${CYAN}--fetch_binlogs <server>${RESET}         | After an XtraBackup restore, for a later moment: only fetch the binlogs of the server the backup came from,"
+    echo -e "                                   | into $BINLOG_RESTORE_DIR. You replay them by hand (the script prints how)."
+    echo -e "  ${CYAN}--help${RESET}                           | Display this help message."
+    echo
+    echo -e "${GREEN}Examples:${RESET}"
+    echo
+    echo -e "  Full backup:           $0 2026-10-31-130108-dbfull.xbstream"
+    echo -e "  Full + 1 incremental:  $0 2026-10-31-130108-dbfull.xbstream 2026-10-31-131934-dbincr.xbstream"
+    echo -e "  The same, local full:  $0 --local 2026-10-31-130108-dbfull.xbstream 2026-10-31-131934-dbincr.xbstream"
+    echo -e "  MySQL Shell archive:   $0 full-instance-backup-2026-10-31-130108.tar.xbcrypt"
+    echo -e "  Binlogs:               $0 --fetch_binlogs mysql-server-1"
+    echo
+    echo -e "${GREEN}Find the names:${RESET}"
+    echo
+    echo -e "  Backups: gcloud storage ls --long --readable-sizes $GCP_BUCKET/ | grep -E 'xbstream|xbcrypt'"
+    echo -e "  Servers: gcloud storage ls $BINLOG_GCP_BUCKET/"
+    echo
+    echo -e "  ${YELLOW}After an XtraBackup restore, MySQL is CLOSED to clients until you run: systemctl restart mysqld${RESET}"
+    echo -e "  Every run is logged to $LOG_FILE (with colors: less -R $LOG_FILE)."
+    echo
+    echo "================================================================================================================================="
+}
+
+
 # === Backup arguments: the full backup, then its incremental backups in order (names as gcloud storage ls shows them) ===
+# With --local before them, this is the local copy of the full backup (empty without it). The incremental backups always come from the bucket:
+LOCAL_FULL_BACKUP=""
+if [ "${1:-}" = "--local" ]; then
+    LOCAL_FULL_BACKUP="$LOCAL_BACKUP_DIR/${2:-}"
+    shift
+fi
 FULL_BACKUP="${1:-}"
 INCREMENTAL_BACKUPS=("${@:2}")
 # The file name decides the path: for a MySQL Shell archive, this is the folder it unpacks to (empty for an XtraBackup restore):
@@ -119,29 +168,31 @@ if [ "$FULL_BACKUP" = "--fetch_binlogs" ]; then
     INCREMENTAL_BACKUPS=()
 fi
 
-if [ -z "$FULL_BACKUP" ] || [ "$*" = "--fetch_binlogs" ]; then
+# --help, and wrong arguments, end here: nothing is logged or changed:
+ARGUMENT_ERROR=""
+case "$*" in
+    --help)
+        show_help
+        exit 0
+        ;;
+    "")
+        ARGUMENT_ERROR="Missing backup argument."
+        ;;
+    --fetch_binlogs)
+        ARGUMENT_ERROR="--fetch_binlogs needs the server the backup came from."
+        ;;
+    --fetch_binlogs\ *)
+        ;;
+    --*)
+        ARGUMENT_ERROR="Invalid argument '$1'."
+        ;;
+esac
+[ -n "$LOCAL_FULL_BACKUP" ] && [[ "$FULL_BACKUP" != *-dbfull.xbstream ]] && ARGUMENT_ERROR="--local needs a full XtraBackup backup (<time>-dbfull.xbstream)."
+
+if [ -n "$ARGUMENT_ERROR" ]; then
     echo
-    echo -e "${RED}╰┈➤ Error: Missing backup argument.${RESET}"
-    echo "======================================================================================================================"
-    echo
-    echo -e " ${CYAN}--Example Usage:${RESET}         | $0 2026-10-31-130108-dbfull.xbstream"
-    echo
-    echo -e " ${CYAN}--With Incrementals:${RESET}     | $0 2026-10-31-130108-dbfull.xbstream \\"
-    echo -e "                          |     2026-10-31-131934-dbincr.xbstream 2026-10-31-132156-dbincr.xbstream"
-    echo -e "                          | The full backup first, then its incremental backups in order, up to the one to restore."
-    echo
-    echo -e " ${CYAN}--MySQL Shell Archive:${RESET}   | $0 full-instance-backup-2026-10-31-130108.tar.xbcrypt"
-    echo -e "                          | Only fetched into $SHELL_RESTORE_DIR. MySQL is not touched: you choose what to load."
-    echo
-    echo -e " ${CYAN}--Fetch Binlogs:${RESET}         | $0 --fetch_binlogs <server the backup came from>"
-    echo -e "                          | After an XtraBackup restore, for a moment later than the backup. Only fetched into $BINLOG_RESTORE_DIR:"
-    echo -e "                          | you replay them by hand (the script prints how). Servers: gcloud storage ls $BINLOG_GCP_BUCKET/"
-    echo
-    echo -e " ${CYAN}--Check Latest Backups:${RESET}  | gcloud storage ls --long --readable-sizes $GCP_BUCKET/ | grep -E 'xbstream|xbcrypt'"
-    echo
-    echo -e " ${YELLOW}--After a Restore:${RESET}       | MySQL is CLOSED to clients until you run: systemctl restart mysqld"
-    echo
-    echo "======================================================================================================================"
+    echo -e "${RED}╰┈➤ Error: $ARGUMENT_ERROR${RESET}"
+    show_help
     exit 1
 fi
 
@@ -159,10 +210,65 @@ format_duration(){
 }
 
 
-# Function to restore one backup into a folder with one command: streamed from the bucket, then decrypted and decompressed by xbstream.
+# Function to download one part of a backup into a file: the bytes from $2 to $3. It tries 3 times, and checks the size:
+download_part(){
+    local TRY
+    for TRY in 1 2 3; do
+        gcloud storage cat --range="$2-$3" "$1" > "$4" && [ "$(stat -c %s "$4")" -eq $(($3 - $2 + 1)) ] && return 0
+        echo -e "${YELLOW}The download of bytes $2-$3 failed (try $TRY of 3).${RESET}" >&2
+        sleep 5
+    done
+    return 1
+}
+
+
+# Function to stream a backup from the bucket, several parts at a time for speed. The parts are printed in order.
+# It runs in a subshell ( ), with its own EXIT trap. Messages go to stderr: stdout is the backup.
+download_backup()(
+    OBJECT=$(gcloud storage objects describe "$1" --format="value(size,generation)") || fail "Unable to read the size of $1." >&2
+    read -r SIZE GENERATION <<< "$OBJECT"
+    [ "$SIZE" -gt 0 ] || fail "Unable to read the size of $1." >&2
+    PARTS_DIR=$(mktemp -d -p /dev/shm mysql_restore_parts.XXXXXX) || fail "Unable to create a folder on the RAM disk /dev/shm." >&2
+    trap 'kill $(jobs -p) 2> /dev/null || true; rm -rf "$PARTS_DIR"' EXIT
+
+    PART_COUNT=$(((SIZE + DOWNLOAD_PART_SIZE - 1) / DOWNLOAD_PART_SIZE))
+    PIDS=()
+    for ((NEXT = 0; NEXT < PART_COUNT + DOWNLOAD_PARTS; NEXT++)); do
+        # Once DOWNLOAD_PARTS are started, print the oldest one before the next one starts:
+        PART=$((NEXT - DOWNLOAD_PARTS))
+        if [ "$PART" -ge 0 ]; then
+            wait "${PIDS[$PART]}" || fail "Part $((PART + 1)) of $PART_COUNT of $1 could not be downloaded." >&2
+            cat "$PARTS_DIR/$PART"
+            rm -f "$PARTS_DIR/$PART"
+        fi
+        if [ "$NEXT" -lt "$PART_COUNT" ]; then
+            START=$((NEXT * DOWNLOAD_PART_SIZE))
+            END=$((START + DOWNLOAD_PART_SIZE - 1))
+            [ "$END" -lt "$SIZE" ] || END=$((SIZE - 1))
+            # The generation: every part comes from the same version of the file:
+            download_part "$1#$GENERATION" "$START" "$END" "$PARTS_DIR/$NEXT" &
+            PIDS[$NEXT]=$!
+        fi
+    done
+)
+
+
+# Function to print a backup: from the bucket, or the full backup from its local copy (--local).
+# It runs in a pipeline, with the backup on stdout, so the ERR message of the main script is off in it:
+read_backup(){
+    trap - ERR
+    if [ -n "$LOCAL_FULL_BACKUP" ] && [ "$1" = "$FULL_BACKUP" ]; then
+        cat "$LOCAL_FULL_BACKUP"
+    else
+        download_backup "$GCP_BUCKET/$1"
+    fi
+}
+
+
+# Function to restore one backup into a folder with one command: streamed (read_backup), then decrypted and decompressed by xbstream.
 # xbstream 8.4 prints "encryption: both encryption key and key file specified." a few times: harmless, only the key file is given:
 restore_backup(){
-    gcloud storage cat "$GCP_BUCKET/$1" | xbstream -x -C "$2" --parallel=16 --decompress --decompress-threads=16 \
+    read_backup "$1" | xbstream -x -C "$2" --parallel=16 --decompress --decompress-threads=16 \
         --decrypt=AES256 --encrypt-key-file="$KEY_FILE" --encrypt-threads=16 --verbose
 }
 
@@ -185,7 +291,7 @@ if [ -n "$SOURCE_SERVER" ]; then
 elif [ -n "$DUMP_FOLDER" ]; then
     echo -e "${GREEN} Fetching the MySQL Shell archive (MySQL is not touched):${RESET} $FULL_BACKUP"
 else
-    echo -e "${GREEN} Starting MySQL restore using Xtrabackup:${RESET} $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)"
+    echo -e "${GREEN} Starting MySQL restore using Xtrabackup:${RESET} $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)${LOCAL_FULL_BACKUP:+, the full backup from $LOCAL_BACKUP_DIR}"
 fi
 echo
 echo -e "${CYAN} All output is being logged to:${RESET} $LOG_FILE"
@@ -203,7 +309,7 @@ elif [ -n "$DUMP_FOLDER" ]; then
     RUN_HEADER="Fetch of the MySQL Shell archive $FULL_BACKUP"
 else
     exec > >(tee "$LOG_FILE") 2>&1
-    RUN_HEADER="XtraBackup restore: $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)"
+    RUN_HEADER="XtraBackup restore: $FULL_BACKUP + ${#INCREMENTAL_BACKUPS[@]} incremental backup(s)${LOCAL_FULL_BACKUP:+, the full backup from $LOCAL_BACKUP_DIR}"
 fi
 echo
 echo -e "${CYAN}===== $(date '+%Y-%m-%d %H:%M:%S') | $(hostname -s) | $RUN_HEADER =====${RESET}"
@@ -267,6 +373,11 @@ done
 
 if [ -z "$SOURCE_SERVER" ]; then
     for BACKUP in "$FULL_BACKUP" "${INCREMENTAL_BACKUPS[@]}"; do
+        # With --local, the full backup only has to be in LOCAL_BACKUP_DIR (--xtrabackup_local backups are never in the bucket):
+        if [ -n "$LOCAL_FULL_BACKUP" ] && [ "$BACKUP" = "$FULL_BACKUP" ]; then
+            [ -f "$LOCAL_FULL_BACKUP" ] || fail "$LOCAL_FULL_BACKUP does not exist."
+            continue
+        fi
         gcloud storage ls "$GCP_BUCKET/$BACKUP" > /dev/null || fail "Not in the bucket: $GCP_BUCKET/$BACKUP"
     done
 fi
@@ -280,7 +391,7 @@ ENCRYPTION_KEY=$(gcloud secrets versions access latest --secret="$ENCRYPTION_KEY
 [ ${#ENCRYPTION_KEY} -eq 32 ] || fail "The encryption key $ENCRYPTION_KEY_SECRET has ${#ENCRYPTION_KEY} characters instead of 32."
 printf '%s' "$ENCRYPTION_KEY" > "$KEY_FILE"
 unset ENCRYPTION_KEY
-echo -e "${YELLOW}Backups found in the bucket, encryption key read from GCP Secret Manager ($ENCRYPTION_KEY_SECRET).${RESET}"
+echo -e "${YELLOW}Backups found, encryption key read from GCP Secret Manager ($ENCRYPTION_KEY_SECRET).${RESET}"
 echo
 
 # === Binlogs: only fetched, then the script ends here, so MySQL and the datadir are not touched. A DBA replays them by hand ===
@@ -412,7 +523,7 @@ echo
 # === Full backup: straight into the datadir ===
 # How long each backup took, for the summary at the end:
 DURATIONS=()
-echo -e "${YELLOW}Starting restore from the full backup $FULL_BACKUP...${RESET}"
+echo -e "${YELLOW}Starting restore from the full backup ${LOCAL_FULL_BACKUP:-$FULL_BACKUP}...${RESET}"
 STEP_START=$(date +%s)
 restore_backup "$FULL_BACKUP" "$DATA_DIR"
 FETCH_TIME=$(format_duration $(($(date +%s) - STEP_START)))
