@@ -359,11 +359,13 @@ xtrabackup_backup() {
             return 1; }
 
         # Run XtraBackup and check for failure. Every file is compressed, then encrypted (AES256) with the key file on the RAM disk.
+        # --encrypt-chunk-size=10M: xtrabackup compresses the data in blocks of up to 10 MB. With the default, 64K, xbstream puts each block together
+        # from up to 160 pieces at the restore, and copies all the earlier ones again for every new piece: a much slower extract.
         # --extra-lsndir also writes xtrabackup_checkpoints (the LSN) to NEW_LSN_DIR: once uploaded, this backup starts a new chain:
         rm -rf "${NEW_LSN_DIR}"
         xtrabackup --backup --datadir="${DATA_DIR}" --stream=xbstream --throttle=60 --parallel=8 --compress \
             --compress-zstd-level=1 --compress-threads=8 --encrypt=AES256 --encrypt-key-file="${ENCRYPTION_KEY_FILE}" \
-            --encrypt-threads=8 --extra-lsndir="${NEW_LSN_DIR}" --login-path=local \
+            --encrypt-threads=8 --encrypt-chunk-size=10M --extra-lsndir="${NEW_LSN_DIR}" --login-path=local \
             > "${BACKUP_DIR}/${XTRABACKUP_FILE}"
 
         # Save Backup Exit Code:
@@ -431,7 +433,7 @@ xtrabackup_incremental_backup() {
         rm -rf "${NEW_LSN_DIR}"
         xtrabackup --backup --datadir="${DATA_DIR}" --stream=xbstream --throttle=60 --parallel=8 --compress \
             --compress-zstd-level=1 --compress-threads=8 --encrypt=AES256 --encrypt-key-file="${ENCRYPTION_KEY_FILE}" \
-            --encrypt-threads=8 --incremental-basedir="${LSN_DIR}" --extra-lsndir="${NEW_LSN_DIR}" --login-path=local \
+            --encrypt-threads=8 --encrypt-chunk-size=10M --incremental-basedir="${LSN_DIR}" --extra-lsndir="${NEW_LSN_DIR}" --login-path=local \
             > "${BACKUP_DIR}/${XTRABACKUP_FILE}"
 
         # Save Backup Exit Code:
