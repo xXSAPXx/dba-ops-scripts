@@ -235,6 +235,12 @@ function installed_db_packages() {
 }
 
 
+# Function to print kB as GB with one decimal:
+function kb_to_gb() {
+    awk -v kb="$1" 'BEGIN {printf "%.1f", kb / 1048576}'
+}
+
+
 # Function to check that all values in a sysctl file are live in the kernel:
 function sysctl_file_is_live() {
     local file="$1" key value live count=0 result=0
@@ -2667,26 +2673,94 @@ function data_disk_check() {
 
 
 
-# Function to check memory overcommit:
+# Function to find the most memory ever promised to programs (Committed_AS), from the SAR history and from now. Prints: <kB> <days of history>
+function commit_highest() {
+    local now_kb
+    now_kb=$(awk '/^Committed_AS/ {print $2}' /proc/meminfo)
+
+    # (sadf -d prints a header with the column names, so kbcommit is found in every sysstat version)
+    find /var/log/sa -maxdepth 1 -name 'sa[0-9]*' ! -name '*.*' 2>/dev/null | while read -r file; do
+        LC_ALL=C sadf -d "$file" -- -r 2>/dev/null
+    done | awk -F';' -v max="$now_kb" -v today="$(date -u +%s)" '
+        /^#/ {col = 0; for (i = 1; i <= NF; i++) if ($i == "kbcommit") col = i; next}
+        col && NF >= col {
+            if ($col + 0 > max + 0) max = $col
+            if (first == "" || $3 < first) first = $3
+        }
+        END {
+            days = 0
+            if (first != "") {gsub(/[-:]/, " ", first); sub(/ UTC/, "", first); days = int((today - mktime(first, 1)) / 86400)}
+            print max, days
+        }'
+}
+
+
+# Function to check memory overcommit (information only, the DBA sets it):
 function overcommit_check() {
-    local mode
+    local mode ratio=80 ram_kb swap_kb limit_kb highest_kb days free_pct history step
     mode=$(cat /proc/sys/vm/overcommit_memory)
 
-    if [[ "$DB_TYPE" == "postgresql" && "$mode" -ne 2 ]]; then
+    # MySQL is one process: a refused request can stop the whole server, so it stays on 0:
+    if [[ "$DB_TYPE" != "postgresql" ]]; then
         echo
-        echo -e "⛔  ${YELLOW}vm.overcommit_memory is ${mode}.${RESET}"
-        manual_step "Memory overcommit for PostgreSQL: with vm.overcommit_memory=2 a query gets 'out of memory' and the OOM killer stays away.
-      The limit is swap + vm.overcommit_ratio % of the RAM without Huge Pages. Too low = failed connections, so size it AFTER the Huge Pages:
-      1. Under load: grep -E 'CommitLimit|Committed_AS' /proc/meminfo
-      2. Start with vm.overcommit_ratio=80 (more if the VM has little swap), save both in /etc/sysctl.d/31-overcommit.conf, then: sysctl -p <FILE>"
-    elif [[ "$DB_TYPE" == "mysql" && "$mode" -eq 2 ]]; then
-        echo
-        echo -e "⛔  ${YELLOW}vm.overcommit_memory is 2 (strict).${RESET}"
-        manual_step "vm.overcommit_memory=2 on a MySQL VM: check that CommitLimit is well above Committed_AS (/proc/meminfo) or go back to 0."
-    else
-        echo
-        echo -e "✅  ${GREEN}vm.overcommit_memory is ${mode}.${RESET}"
+        if [[ "$mode" -eq 2 ]]; then
+            echo -e "⛔  ${YELLOW}vm.overcommit_memory is 2 (strict).${RESET}"
+            manual_step "vm.overcommit_memory=2 on a MySQL VM: check that CommitLimit is well above Committed_AS (/proc/meminfo) or go back to 0."
+        else
+            echo -e "✅  ${GREEN}vm.overcommit_memory is ${mode}.${RESET}"
+        fi
+        return 0
     fi
+
+    # The limit: with 2 the kernel has it, otherwise calculate what it would be || Hugetlb = the RAM in Huge Pages:
+    ram_kb=$(awk '/^MemTotal/ {t=$2} /^Hugetlb:/ {h=$2} END {print t - h}' /proc/meminfo)
+    swap_kb=$(awk '/^SwapTotal/ {print $2}' /proc/meminfo)
+    if [[ "$mode" -eq 2 ]]; then
+        limit_kb=$(awk '/^CommitLimit/ {print $2}' /proc/meminfo)
+    else
+        limit_kb=$((swap_kb + ram_kb * ratio / 100))
+    fi
+
+    read -r highest_kb days <<< "$(commit_highest)"
+    free_pct=$(((limit_kb - highest_kb) * 100 / limit_kb))
+    history="last ${days} days"
+    [[ "$days" -lt 1 ]] && history="less than 1 day of history"
+
+    echo
+    if [[ "$mode" -eq 2 && "$free_pct" -ge 20 ]]; then
+        echo -e "✅  ${GREEN}vm.overcommit_memory is 2. (Limit: $(kb_to_gb "$limit_kb") GB | Highest use: $(kb_to_gb "$highest_kb") GB, ${history})${RESET}"
+        return 0
+    fi
+
+    if [[ "$mode" -eq 2 ]]; then
+        echo -e "⛔  ${YELLOW}vm.overcommit_memory is 2 but the limit is too low.${RESET}"
+        manual_step "Memory overcommit: the limit is too low, connections and queries can fail with 'out of memory' while there is free RAM.
+      Limit:       $(kb_to_gb "$limit_kb") GB (vm.overcommit_ratio is $(cat /proc/sys/vm/overcommit_ratio))
+      Highest use: $(kb_to_gb "$highest_kb") GB (${history}). At least 20% of the limit must stay free
+      Raise vm.overcommit_ratio (90 at most), add swap or RAM, or lower work_mem / max_connections"
+        return 0
+    fi
+
+    echo -e "⛔  ${YELLOW}vm.overcommit_memory is ${mode}.${RESET}"
+    step="Memory overcommit for PostgreSQL: with vm.overcommit_memory=2 a query gets 'out of memory' and the OOM killer stays away.
+      Limit with 2: $(kb_to_gb "$limit_kb") GB (swap $(kb_to_gb "$swap_kb") GB + ${ratio}% of $(kb_to_gb "$ram_kb") GB, the RAM without Huge Pages)
+      Highest use:  $(kb_to_gb "$highest_kb") GB (${history})"
+
+    if [[ "$free_pct" -lt 20 ]]; then
+        manual_step "$step
+      It does NOT fit: at least 20% of the limit must stay free. Do not set it. First add swap or RAM, or lower work_mem / max_connections"
+        return 0
+    fi
+
+    step+="
+      It fits: ${free_pct}% of the limit stays free."
+    [[ "$days" -lt 7 ]] && step+=" But wait for a full week with the real load, then run --system_report again"
+    [[ "$(awk '/^HugePages_Total/ {print $2}' /proc/meminfo)" -eq 0 ]] && step+="
+      Set the Huge Pages first: they change these numbers"
+    manual_step "$step
+      1. echo 'vm.overcommit_ratio=${ratio}' > /etc/sysctl.d/31-overcommit.conf
+      2. echo 'vm.overcommit_memory=2' >> /etc/sysctl.d/31-overcommit.conf
+      3. sysctl -p /etc/sysctl.d/31-overcommit.conf"
 }
 
 
