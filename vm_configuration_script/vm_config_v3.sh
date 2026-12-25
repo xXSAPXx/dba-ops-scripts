@@ -13,7 +13,7 @@ YELLOW="\e[33m"
 RESET="\e[0m"
 
 # List of DNF Packages to check for and then install:
-package_list=("htop" "btop" "atop" "iotop" "sysstat" "lsof" "curl" "wget" "bind-utils" "iproute" "iperf3" "telnet" "tcpdump" "traceroute" "vim-enhanced" "bat" "bash-completion" "git" "tmux" "chrony" "audit" "python3-dnf-plugin-versionlock" "policycoreutils-python-utils")
+package_list=("htop" "btop" "iotop" "sysstat" "lsof" "curl" "bind-utils" "iproute" "iperf3" "telnet" "tcpdump" "traceroute" "vim-enhanced" "bat" "bash-completion" "tmux" "zstd" "chrony" "audit" "python3-dnf-plugin-versionlock" "policycoreutils-python-utils")
 
 # HOW TO ADD A NEW SETTING:
 #   1. Write 2 functions: <name>_check (changes nothing) and <name>_config (fixes it), then add them to the 2 lists below.
@@ -319,7 +319,7 @@ function check_system_updates() {
         echo
 
         # Run check-update and store the exit code immediately
-        sudo dnf check-update &>/dev/null
+        dnf check-update &>/dev/null
         CHECK_UPDATE_EXIT_CODE=$?
 
         if [ $CHECK_UPDATE_EXIT_CODE -eq 100 ]; then
@@ -586,7 +586,7 @@ function print_install_commands() {
 
     # Only PGDG for PostgreSQL: Rocky / EPEL have packages with the same names but other paths and service names
     versions=$(dnf -y -q list --available --showduplicates "$1" 2>/dev/null \
-        | awk -v name="$1." 'index($1, name) == 1 && (name !~ /^(postgresql|pgbackrest)/ || $2 ~ /PGDG/) {print $2}' \
+        | awk -v name="$1." 'index($1, name) == 1 && (name !~ /^(postgresql|pgbackrest|pg_activity)/ || $2 ~ /PGDG/) {print $2}' \
         | sort -V -r -u | choose_versions)
 
     echo
@@ -630,7 +630,7 @@ function mysql_versions() {
     echo
     install_db_repo percona-release https://repo.percona.com/yum/percona-release-latest.noarch.rpm || return 1
     disable_os_db_module mysql
-    for repo in ps-84-lts pxb-84-lts; do
+    for repo in ps-84-lts pxb-84-lts pt; do
         if ! percona-release enable "$repo" release &>/dev/null; then
             echo -e "❌  ${RED}Failed to enable the Percona repository $repo.${RESET}"
             return 1
@@ -639,6 +639,8 @@ function mysql_versions() {
 
     print_install_commands percona-server-server percona-server-client percona-server-shared percona-icu-data-files || result=1
     print_install_commands percona-xtrabackup-84 || result=1
+    # Slow query reports / schema changes without blocking / replication checks:
+    print_install_commands percona-toolkit || result=1
     data_disk_before_install
 
     echo
@@ -671,6 +673,8 @@ function postgresql_versions() {
         print_install_commands "postgresql${major}-server" "postgresql${major}" "postgresql${major}-libs" "postgresql${major}-contrib" || result=1
     done
     print_install_commands pgbackrest || result=1
+    # Live view of the sessions / queries / locks:
+    print_install_commands pg_activity || result=1
     data_disk_before_install
 
     echo
