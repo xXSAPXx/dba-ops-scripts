@@ -196,9 +196,9 @@ function db_pid() {
 }
 
 
-# Function to list the installed DB packages:
+# Function to list the installed DB packages (with the backup tool: pgBackRest needs the same version on every server that shares a repository):
 function installed_db_packages() {
-    rpm -qa --queryformat '%{NAME}\n' | grep -E '^(percona-(server|icu|xtrabackup|postgresql)|mysql-(community|server)|mysql[0-9.]+-server|mariadb|postgresql[0-9]*(-|$))' | sort -u
+    rpm -qa --queryformat '%{NAME}\n' | grep -E '^(percona-(server|icu|xtrabackup|postgresql)|mysql-(community|server)|mysql[0-9.]+-server|mariadb|postgresql[0-9]*(-|$)|pgbackrest$)' | sort -u
 }
 
 
@@ -286,15 +286,15 @@ function print_vm_details() {
     echo -e "${CYAN}Kernel Version:${RESET}         $(uname -r)"
     echo -e "${CYAN}Architecture:${RESET}           $(uname -m)"
     echo -e "${CYAN}Virtualization Type:${RESET}    $(systemd-detect-virt)"
-    echo -e "${CYAN}Product Name:${RESET}           $(dmidecode -s system-product-name)"
+    echo -e "${CYAN}Product Name:${RESET}           $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
     echo
     echo
     echo -e ${LBLUE}"Hardware Information:"${RESET}
     echo -e "---------------------"
     echo -e "${CYAN}CPU:${RESET}                   $(lscpu | awk -F: '/^Model name/ {print $2}' | xargs)"
     echo -e "${CYAN}CPU Cores:${RESET}             $(nproc)"
-    echo -e "${CYAN}Hardware Vendor:${RESET}       $(dmidecode -s system-manufacturer)"
-    echo -e "${CYAN}Firmware Version:${RESET}      $(dmidecode -s bios-version)"
+    echo -e "${CYAN}Hardware Vendor:${RESET}       $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+    echo -e "${CYAN}Firmware Version:${RESET}      $(cat /sys/class/dmi/id/bios_version 2>/dev/null)"
     echo -e "${CYAN}Storage Device Type:${RESET}   $(lsblk -d -o NAME,ROTA,TRAN --noheadings | awk '{printf "NAME:%s | ROTA:%s | TRAN:%s  ", $1,$2,$3}')"
     echo
     echo
@@ -836,10 +836,9 @@ function bash_history_check() {
 # Function to configure bash history:
 function bash_history_config() {
 
-    touch /etc/profile.d/bash_history.sh &>/dev/null
     BASH_HISTORY_SH_FILE=/etc/profile.d/bash_history.sh
 
-    if grep -qE '^\s*# ROOT User Bash History Configuration:' "$BASH_HISTORY_SH_FILE"; then
+    if grep -qsE '^\s*# ROOT User Bash History Configuration:' "$BASH_HISTORY_SH_FILE"; then
         echo
         echo -e "✅  ${GREEN}Bash history is already configured.${RESET}"
     else
@@ -1234,7 +1233,18 @@ function selinux_check() {
     else
         echo
         echo -e "✅  ${GREEN}SELinux is enforcing.${RESET}"
+        selinux_db_domain_note
     fi
+}
+
+
+# Function to tell when SELinux is enforcing but does not limit the running DB. (The SELinux policy has no label for /usr/pgsql-*/bin,
+# the path of the PGDG packages, so PostgreSQL runs in the domain unconfined_service_t):
+function selinux_db_domain_note() {
+    local pid
+    pid=$(db_pid)
+    [[ "$pid" -gt 0 && "$(ps -o label= -p "$pid" 2>/dev/null)" == *:unconfined_service_t:* ]] || return 0
+    echo -e "╰┈➤   ⛔  ${YELLOW}SELinux does not limit ${SERVICE_NAME}: it runs as unconfined_service_t (normal for the PGDG packages).${RESET}"
 }
 
 
@@ -1964,7 +1974,9 @@ EOF
 
 
 
-# Function to print the audit rules for this VM (only for files that exist: a missing path stops the loading of the rules).
+# Function to print the audit rules for this VM (only for files that exist now).
+# "-i" at the top: without it, one path that is missing at boot (the PostgreSQL configuration, when the data disk is not mounted)
+# stops the loading, and all rules after it are lost.
 # Logins and sudo commands are recorded by the system without rules:
 function audit_rules_wanted() {
     local path pg_conf db_paths=()
@@ -1981,6 +1993,9 @@ function audit_rules_wanted() {
     fi
 
     echo "# Created by the VM configuration script. Search: ausearch -k <KEY> -i"
+    echo
+    echo "# Continue after a rule that can not be loaded:"
+    echo "-i"
     echo
     echo "# Changes to users / sudo / SSH:"
     for path in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh/sshd_config /etc/ssh/sshd_config.d; do
