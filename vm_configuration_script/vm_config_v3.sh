@@ -17,7 +17,7 @@ package_list=("htop" "btop" "iotop" "sysstat" "lsof" "curl" "bind-utils" "iprout
 
 # HOW TO ADD A NEW SETTING:
 #   1. Write 2 functions: <name>_check (changes nothing) and <name>_config (fixes it), then add them to the 2 lists below.
-#   2. Return 0 = OK, return 1 = NOT OK. The functions that return 1 are listed in the summary and the script exits with 1.
+#   2. Return 0 = OK, return 1 = NOT OK. The summary counts the functions that return 1 and the script exits with 1.
 #   3. If bash can NOT choose the value safely: call manual_step "what the DBA must do" -- It is printed at the end of the run.
 #   4. A setting that ONLY the DBA can fix needs just a <name>_check in (func_list_dba_checks) -- It runs in both modes.
 #   5. For settings that depend on the database use: $DB_TYPE / $SERVICE_NAME / $DATA_DIR
@@ -27,7 +27,7 @@ func_list_sys_checks=("bash_profile_check" "bash_history_check" "time_format_che
 func_list_sys_config=("bash_profile_config" "bash_history_config" "time_format_config" "time_sync_config" "swappiness_config" "dnf_config" "dnf_automatic_config" "db_version_lock_config" "selinux_config" "thp_mhp_config" "network_performance_config" "kernel_io_config" "vm_memory_config" "udev_rules_config" "sar_config" "journald_config" "ssh_timeout_config" "audit_config" "db_mount_config" "db_limits_config" "db_oom_config" "jemalloc_config")
 
 # List of checks for settings that the script does NOT change (The DBA has to decide):
-func_list_dba_checks=("data_disk_check" "overcommit_check" "numa_check" "tuned_check")
+func_list_dba_checks=("data_disk_check" "overcommit_check" "swap_check" "numa_check" "tuned_check" "percona_telemetry_check")
 
 # Filled during the run and printed in the summary:
 MANUAL_STEPS=()
@@ -55,9 +55,9 @@ function show_help() {
     echo -e "  ${CYAN}--update${RESET}                                  | Check If System Packages are updated - if not, update the system. (NOT the DB packages)"
     echo -e "  ${CYAN}--help${RESET}                                    | Display this help message."
     echo
-    echo -e "  ${CYAN}--data_dir PATH${RESET}                           | Optional: the DB data directory. Default: /var/lib/mysql or /var/lib/pgsql"
+    echo -e "  ${CYAN}--data_dir PATH${RESET}                           | Only for a custom data folder - Default: /var/lib/mysql or /var/lib/pgsql --- Example: --system_configure --db mysql --data_dir /data/mysql"
     echo
-    echo -e "${GREEN}Order on a new VM:${RESET} mount the data disk --> --fix --> --mysql_versions / --postgresql_versions --> install the DB --> --system_configure --> reboot --> --system_report"
+    echo -e "${GREEN}Order on a new VM:${RESET} mount the data disk --> --fix --> --mysql_versions / --postgresql_versions --> install the DB --> --system_configure --> --update --> reboot --> --system_report"
     echo
     echo "===================================================================================================================="
 
@@ -94,7 +94,7 @@ function print_summary() {
     fi
 
     if [[ ${#NOT_OK_FUNCS[@]} -gt 0 ]]; then
-        echo -e "❌  ${RED}NOT OK: ${NOT_OK_FUNCS[*]}${RESET}"
+        echo -e "❌  ${RED}Not OK: ${#NOT_OK_FUNCS[@]} (see the ❌ lines above)${RESET}"
         echo
         return 1
     fi
@@ -161,21 +161,47 @@ function db_service_missing() {
 }
 
 
-# Function to warn at the start if the DB is not installed. $1 = "ask": the user must confirm to continue:
+# Function to print a big warning. $1 = the text:
+function print_warning() {
+    echo -e "⛔  ${YELLOW}====================================================================${RESET}"
+    echo -e "⛔  ${YELLOW}WARNING: $1${RESET}"
+    echo -e "⛔  ${YELLOW}====================================================================${RESET}"
+}
+
+
+# Function to warn at the start if the DB is not installed. Returns 1 if it is not:
 function db_not_installed_warning() {
-    local answer=""
     db_service_found && return 0
 
-    echo -e "⛔  ${YELLOW}====================================================================${RESET}"
-    echo -e "⛔  ${YELLOW}WARNING: NO ${DB_TYPE} SERVICE FOUND ON THIS VM!${RESET}"
-    echo -e "⛔  ${YELLOW}====================================================================${RESET}"
+    print_warning "NO ${DB_TYPE} SERVICE FOUND ON THIS VM!"
     echo -e "╰┈➤   ${YELLOW}Skipped without the DB: version lock / data disk protection / OS limits / OOM protection / memory allocator${RESET}"
     if [[ "$DB_TYPE" == "postgresql" ]]; then
         echo -e "╰┈➤   ${YELLOW}(Also when more than one PostgreSQL version is installed and none is running or enabled)${RESET}"
     fi
     echo -e "╰┈➤   ${YELLOW}Better: install the DB first (see --${DB_TYPE}_versions), then run this again.${RESET}"
     echo
-    [[ "${1:-}" == "ask" ]] || return 0
+    return 1
+}
+
+
+# Function to warn at the start if the DB data is not on its own disk. Returns 1 if it is not:
+function data_disk_warning() {
+    data_dir_is_mounted && return 0
+
+    print_warning "$DATA_DIR IS NOT ON A SEPARATE DISK!"
+    echo -e "╰┈➤   ${YELLOW}Skipped without the data disk: disk tuning / data disk protection${RESET}"
+    if [[ -n "$(ls -A "$DATA_DIR" 2>/dev/null)" ]]; then
+        echo -e "╰┈➤   ${YELLOW}$DATA_DIR already has files on the OS disk. Stop the DB and copy them to the new disk, or they are hidden after the mount.${RESET}"
+    fi
+    echo -e "╰┈➤   ${YELLOW}Better: mount the data disk first, then run this again. (Is the data in another folder? Use --data_dir PATH)${RESET}"
+    echo
+    return 1
+}
+
+
+# Function to ask before the script continues after a warning (no answer = stop):
+function ask_to_continue() {
+    local answer=""
 
     read -r -p "╰┈➤   Continue anyway? (Y/N): " answer
     echo
@@ -185,6 +211,13 @@ function db_not_installed_warning() {
         echo
         return 1
     fi
+}
+
+
+# Function to tell the DBA to put the data on its own disk (the same text everywhere = printed once):
+function data_disk_manual_step() {
+    manual_step "Put $DATA_DIR on its own disk: XFS / mounted by UUID in /etc/fstab / noatime. (Is the data in another folder? Use --data_dir PATH)
+      Then run --system_configure again: it tunes the disk and stops the DB from starting without it."
 }
 
 
@@ -613,7 +646,7 @@ function print_install_commands() {
 function data_disk_before_install() {
     data_dir_is_mounted && return 0
     echo
-    echo -e "⛔  ${YELLOW}$DATA_DIR is NOT on a separate disk. Mount the data disk there BEFORE you install the DB!${RESET}"
+    print_warning "$DATA_DIR IS NOT ON A SEPARATE DISK! Mount the data disk there BEFORE you install the DB."
 }
 
 
@@ -645,7 +678,7 @@ function mysql_versions() {
 
     echo
     echo -e "${GREEN}After the install:${RESET}"
-    echo "  1. Set /etc/my.cnf BEFORE the first start (lower_case_table_names can not be changed later)"
+    echo "  1. Check /etc/my.cnf BEFORE the first start (lower_case_table_names is fixed after it: keep the default 0, unless the app needs 1)"
     echo "  2. systemctl enable --now mysqld"
     echo "  3. grep 'temporary password' /var/log/mysqld.log"
     echo "  4. Run this script with: --system_configure --db mysql"
@@ -715,12 +748,15 @@ function check_system_config() {
     echo -e "Checking System Configuration: (DB: ${DB_TYPE} | Service: ${SERVICE_NAME:-not found} | Data: ${DATA_DIR})"
     echo
     db_not_installed_warning
+    data_disk_warning
     run_functions "${func_list_sys_checks[@]}" "${func_list_dba_checks[@]}"
     print_summary
 }
 
 # Function to initiate all system configure functions in (func_list_sys_config):
 function fix_system_config() {
+    local warnings=0
+
     echo -e "_________________________________________________________________________________"
     echo
     
@@ -730,7 +766,11 @@ function fix_system_config() {
     set_db_variables
     echo -e "Checking System Configuration: (DB: ${DB_TYPE} | Service: ${SERVICE_NAME:-not found} | Data: ${DATA_DIR})"
     echo
-    db_not_installed_warning ask || return 1
+    db_not_installed_warning || warnings=1
+    data_disk_warning || warnings=1
+    if [[ "$warnings" -eq 1 ]]; then
+        ask_to_continue || return 1
+    fi
     run_functions "${func_list_sys_config[@]}" "${func_list_dba_checks[@]}"
     print_summary
 }
@@ -739,22 +779,21 @@ function fix_system_config() {
 
 ########################################################## SYSTEM CHECK / CONFIG FUNCTIONS ##########################################################
 ########################################################## SYSTEM CHECK / CONFIG FUNCTIONS ##########################################################
+# Function to check if the profile file has everything (The hostname must be read at login: a VM cloned from DEV must not keep the DEV color):
+function bash_profile_is_ok() {
+    grep -qsF 'case "$(hostname -s' "$1" && grep -qsF "alias vi='vim'" "$1"
+}
+
+
 # Function for checking prompt_configuration:
 function bash_profile_check() {
 
     BASH_PROMPT_SH_FILE=/etc/profile.d/bash_profile.sh
 
     # Check if prompt is already configured:
-    if [[ -f "$BASH_PROMPT_SH_FILE" ]]; then
-        # (The hostname must be read at login: a VM cloned from DEV must not keep the DEV color)
-        if grep -qF 'case "$(hostname -s' "$BASH_PROMPT_SH_FILE"; then
-            echo
-            echo -e "✅  ${GREEN}Bash profile is already configured.${RESET}"
-        else
-            echo
-            echo -e "❌  ${RED}Bash profile is not configured.${RESET}"
-            return 1
-        fi
+    if bash_profile_is_ok "$BASH_PROMPT_SH_FILE"; then
+        echo
+        echo -e "✅  ${GREEN}Bash profile is already configured.${RESET}"
     else
         echo
         echo -e "❌  ${RED}Bash profile is not configured.${RESET}"
@@ -769,7 +808,7 @@ function bash_profile_config() {
     BASH_PROMPT_SH_FILE=/etc/profile.d/bash_profile.sh
 
     # Check if the prompt is already configured:
-    if grep -qF 'case "$(hostname -s' "$BASH_PROMPT_SH_FILE" 2>/dev/null; then
+    if bash_profile_is_ok "$BASH_PROMPT_SH_FILE"; then
         echo
         echo -e "✅  ${GREEN}Bash profile is already configured.${RESET}"
     else
@@ -778,6 +817,9 @@ function bash_profile_config() {
         # Append the prompt configuration to file:
         cat <<'EOF' > "$BASH_PROMPT_SH_FILE"
 # Custom Bash Profile Settings:
+
+# All users: vi opens vim (On Rocky vi is a small version without colors):
+command -v vim >/dev/null 2>&1 && { alias vi='vim'; }
 
 # If user ID = 0(ROOT) then set red color for the prompt:
 if [ "$(id -u)" -eq 0 ]; then
@@ -1332,12 +1374,52 @@ function mhp_manual_step() {
 }
 
 
+# Function to check if the Huge Pages are reserved and if the DB really uses them (asks the kernel: the DB can fall back to normal memory with the setting still ON):
+function mhp_check() {
+    local total free page_kb pid used_kb
+    total=$(awk '/^HugePages_Total/ {print $2}' /proc/meminfo)
+    # (Rsvd = free pages that already belong to a process)
+    free=$(awk '/^HugePages_Free/ {f=$2} /^HugePages_Rsvd/ {r=$2} END {print f - r}' /proc/meminfo)
+    page_kb=$(awk '/^Hugepagesize/ {print $2}' /proc/meminfo)
+
+    echo
+    if [[ "${total:-0}" -eq 0 ]]; then
+        echo -e "⛔  ${YELLOW}MHP (Manual Huge Pages) count is 0.${RESET}"
+        mhp_manual_step
+        return 0
+    fi
+
+    pid=0
+    db_service_found && pid=$(db_pid)
+    if [[ "$pid" -eq 0 ]]; then
+        echo -e "⛔  ${YELLOW}MHP (Manual Huge Pages): ${total} reserved. Can not check if the DB uses them: it is not running.${RESET}"
+        return 0
+    fi
+
+    used_kb=$(awk '/^HugetlbPages/ {print $2}' "/proc/$pid/status")
+    if [[ "${used_kb:-0}" -gt 0 ]]; then
+        echo -e "✅  ${GREEN}MHP (Manual Huge Pages): $SERVICE_NAME uses them. (Reserved: ${total} | Free: ${free})${RESET}"
+        return 0
+    fi
+
+    echo -e "⛔  ${YELLOW}MHP (Manual Huge Pages): ${total} ($((total * page_kb / 1024)) MB) reserved but $SERVICE_NAME does NOT use them.${RESET}"
+    if [[ "$DB_TYPE" == "mysql" ]]; then
+        manual_step "Huge Pages: ${total} are reserved but MySQL does not use them, so this RAM is lost. The usual reasons:
+      1. large_pages=ON is not in my.cnf or MySQL was not restarted after the change
+      2. Too few pages (needed: innodb_buffer_pool_size in GB x 512, plus about 5%). Check: grep large_page /var/log/mysqld.log"
+    else
+        manual_step "Huge Pages: ${total} are reserved but PostgreSQL does not use them, so this RAM is lost. The usual reasons:
+      1. huge_pages=off in postgresql.conf or PostgreSQL was not restarted after the change
+      2. Too few pages (needed: SHOW shared_memory_size_in_huge_pages;). With huge_pages=try there is no error, with huge_pages=on it does not start"
+    fi
+}
+
+
 # Function to check THP / MHP:
 function thp_mhp_check() {
     
     # Variables: 
     THP_ENABLED_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
-    MHP_SYS_FILE="/proc/sys/vm/nr_hugepages"
     local result=0
 
     # Check THP (Transparent Huge Pages)
@@ -1356,15 +1438,7 @@ function thp_mhp_check() {
     fi
 
     # Check MHP (Manual Huge Pages)
-    MHP_COUNT=$(cat "$MHP_SYS_FILE")
-    if [[ "$MHP_COUNT" -gt 0 ]]; then
-        echo
-        echo -e "✅  ${GREEN}MHP (Manual Huge Pages) is enabled. Count: $MHP_COUNT${RESET}"
-    else
-        echo
-        echo -e "⛔  ${YELLOW}MHP (Manual Huge Pages) count is 0.${RESET}"
-        mhp_manual_step
-    fi
+    mhp_check
 
     return $result
 }
@@ -1375,7 +1449,6 @@ function thp_mhp_check() {
 function thp_mhp_config() {
 
     # Variables: 
-    MHP_STATUS=$(cat /proc/sys/vm/nr_hugepages)
     THP_ENABLED_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
     THP_DEFRAG_FILE="/sys/kernel/mm/transparent_hugepage/defrag"
     local result=0
@@ -1411,14 +1484,7 @@ function thp_mhp_config() {
     # MHP (Manual Huge Pages) -- The DBA has to size them
     # ---------------------------------------------------------
 
-    if [[ $MHP_STATUS -gt 0 ]]; then
-        echo
-        echo -e "✅  ${GREEN}HugePages are already configured on this system (${MHP_STATUS}). No changes made.${RESET}"
-    else
-        echo
-        echo -e "⛔  ${YELLOW}HugePages are NOT configured by the script - see DBA TO DO.${RESET}"
-        mhp_manual_step
-    fi
+    mhp_check
 
     return $result
 }
@@ -1697,7 +1763,7 @@ function udev_rules_config() {
     if [[ -z "$disks" ]]; then
         echo
         echo -e "⛔  ${YELLOW}Disk tuning: no separate DB disk found for $DATA_DIR. No changes made - see DBA TO DO.${RESET}"
-        manual_step "Mount the DB disk on $DATA_DIR (or use --data_dir PATH), then run --system_configure again to tune the disk."
+        data_disk_manual_step
         return 0
     fi
 
@@ -2171,7 +2237,7 @@ function db_mount_config() {
     if ! data_dir_is_mounted; then
         echo
         echo -e "⛔  ${YELLOW}Data disk protection: $DATA_DIR is not on a separate disk. No changes made - see DBA TO DO.${RESET}"
-        manual_step "Mount the DB disk on $DATA_DIR (or use --data_dir PATH), then run --system_configure again to protect the DB from starting without it."
+        data_disk_manual_step
         return 0
     fi
 
@@ -2415,9 +2481,26 @@ function mysql_preload_value() {
 }
 
 
-# Function to check if the running MySQL has jemalloc (or tcmalloc) in memory -- the only real proof:
+# Function to check if the running MySQL has loaded jemalloc (or tcmalloc):
 function mysql_allocator_live() {
     grep -E 'jemalloc|tcmalloc' "/proc/$(db_pid)/maps" >/dev/null 2>&1
+}
+
+
+# Function to check if jemalloc is loaded but NOT used: another library is before it in LD_PRELOAD and gives the memory.
+# (Only glibc and tcmalloc use the [heap] area of a process, jemalloc does not)
+function jemalloc_not_used() {
+    grep -q 'libjemalloc' "/proc/$(db_pid)/maps" 2>/dev/null && grep -qF '[heap]' "/proc/$(db_pid)/maps"
+}
+
+
+# Function to report that jemalloc is loaded but not used:
+function jemalloc_not_used_report() {
+    echo
+    echo -e "❌  ${RED}Jemalloc is loaded but MySQL does NOT use it.${RESET}"
+    manual_step "Jemalloc is loaded but MySQL gets its memory from another library that is before it in LD_PRELOAD:
+      1. Leave only jemalloc in LD_PRELOAD. Check: systemctl cat $SERVICE_NAME / /etc/sysconfig/mysql
+      2. Restart MySQL, then check in MySQL: SELECT * FROM performance_schema.malloc_stats;   (NMALLOC of small: thousands = used, 0-10 = not used)"
 }
 
 
@@ -2436,9 +2519,15 @@ function jemalloc_check() {
         return 1
     fi
 
-    if [[ "$(db_pid)" -ne 0 ]] && mysql_allocator_live; then
+    if [[ "$(db_pid)" -ne 0 ]] && jemalloc_not_used; then
+        jemalloc_not_used_report
+        return 1
+    elif [[ "$(db_pid)" -ne 0 ]] && mysql_allocator_live; then
         echo
         echo -e "✅  ${GREEN}MySQL is running with $(grep -oE 'lib(jemalloc|tcmalloc)[^ ]*' "/proc/$(db_pid)/maps" | sort -u | head -1).${RESET}"
+        if grep -q 'libjemalloc' "/proc/$(db_pid)/maps"; then
+            echo -e "╰┈➤   To confirm in MySQL: SELECT * FROM performance_schema.malloc_stats;   (NMALLOC of small: thousands = used, 0-10 = not used)"
+        fi
         # Loaded now, but will it be there after a restart?
         if [[ ! "$(mysql_preload_value)" =~ jemalloc|tcmalloc ]]; then
             echo -e "╰┈➤   ❌  ${RED}But LD_PRELOAD is not in the $SERVICE_NAME unit any more - the next restart goes back to glibc.${RESET}"
@@ -2492,6 +2581,12 @@ function jemalloc_config() {
         return 0
     fi
 
+    # More than one library in LD_PRELOAD and jemalloc is not the first: only the DBA can say which one to remove
+    if [[ "$(db_pid)" -ne 0 && ! -e "$(mysql_preload_value)" ]] && jemalloc_not_used; then
+        jemalloc_not_used_report
+        return 1
+    fi
+
     if [[ -n "$(mysql_preload_value)" && -e "$(mysql_preload_value)" ]]; then
         echo
         echo -e "✅  ${GREEN}Jemalloc is already configured for MySQL: $(mysql_preload_value)${RESET}"
@@ -2523,7 +2618,7 @@ EOF
         echo -e "╰┈➤   ✅  ${GREEN}Jemalloc configured for MySQL.${RESET}"
     fi
 
-    if [[ "$(db_pid)" -ne 0 ]] && ! mysql_allocator_live; then
+    if [[ "$(db_pid)" -ne 0 ]] && { ! mysql_allocator_live || jemalloc_not_used; }; then
         db_restart_needed
     fi
     return 0
@@ -2540,7 +2635,7 @@ function data_disk_check() {
     if [[ -z "$(disks_under_path "$DATA_DIR")" || "$(disks_under_path "$DATA_DIR")" == "$(disks_under_path /)" ]]; then
         echo
         echo -e "⛔  ${YELLOW}$DATA_DIR is NOT on a separate disk.${RESET}"
-        manual_step "Put $DATA_DIR on its own disk: XFS / mounted by UUID in /etc/fstab / noatime. (Other path? Use --data_dir PATH)"
+        data_disk_manual_step
         return 0
     fi
 
@@ -2596,6 +2691,27 @@ function overcommit_check() {
 
 
 
+# Function to check swap:
+function swap_check() {
+    local swap_mb
+    swap_mb=$(awk '/^SwapTotal/ {print int($2 / 1024)}' /proc/meminfo)
+
+    if [[ "$swap_mb" -gt 0 ]]; then
+        echo
+        echo -e "✅  ${GREEN}Swap: ${swap_mb} MB.${RESET}"
+        return 0
+    fi
+
+    echo
+    echo -e "⛔  ${YELLOW}There is no swap.${RESET}"
+    manual_step "Swap: without it Linux kills a process at once when the memory runs out. Add a small one on the OS disk (example: 2 GB):
+      1. dd if=/dev/zero of=/swapfile bs=1M count=2048 && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+      2. echo '/swapfile none swap defaults 0 0' >> /etc/fstab && systemctl daemon-reload
+      (With swappiness 1 it is used only when the memory is almost full)"
+}
+
+
+
 # Function to check NUMA (big VMs have more than one memory node):
 function numa_check() {
     local nodes
@@ -2633,6 +2749,23 @@ function tuned_check() {
     echo -e "⛔  ${YELLOW}TuneD is running (Profile: ${profile:-none}).${RESET}"
     manual_step "TuneD (Profile: ${profile:-none}) can change THP / swappiness / read-ahead at boot. Run --system_report after a reboot.
       If a value is different: systemctl disable --now tuned"
+}
+
+
+
+# Function to check the Percona telemetry (installed together with Percona Server):
+function percona_telemetry_check() {
+    if ! systemctl is-active percona-telemetry-agent &>/dev/null && ! systemctl is-enabled percona-telemetry-agent &>/dev/null; then
+        echo
+        echo -e "✅  ${GREEN}Percona telemetry is not running.${RESET}"
+        return 0
+    fi
+
+    echo
+    echo -e "⛔  ${YELLOW}Percona telemetry is running.${RESET}"
+    manual_step "Percona telemetry sends usage data about this server to Percona. To turn it off:
+      1. systemctl disable --now percona-telemetry-agent
+      2. percona_telemetry_disable=1 under [mysqld] in my.cnf (at the next restart MySQL stops collecting the data)"
 }
 
 
